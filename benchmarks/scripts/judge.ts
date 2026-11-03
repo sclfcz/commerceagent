@@ -600,7 +600,7 @@ export function buildJudgePayloadPreview(samples: BlindSample[]) {
   );
 }
 
-function sourceHash(runDirectory: string, samples: BlindSample[]) {
+export function judgeSourceHash(runDirectory: string, samples: BlindSample[]) {
   const used = new Set(samples.map((sample) => sample.executionIndex));
   const sources = [...used]
     .sort((a, b) => a - b)
@@ -1049,7 +1049,7 @@ export async function runJudge(args = process.argv.slice(2)) {
     promptfooVersion: JSON.parse(
       fs.readFileSync(path.join(benchmarkDirectory, 'package.json'), 'utf8'),
     ).devDependencies.promptfoo,
-    sourceHash: sourceHash(runDirectory, samples),
+    sourceHash: judgeSourceHash(runDirectory, samples),
     calibrationScope:
       'Only this execution, its sampled dev answers, source/rubric revision and requested gateway route; no guarantee of the upstream model version or future runs.',
   };
@@ -1228,7 +1228,7 @@ export async function runJudge(args = process.argv.slice(2)) {
     deterministicAndJudgeScoresRemainSeparate: true,
     startedAt,
     completedAt: new Date().toISOString(),
-    sourceHash: sourceHash(runDirectory, samples),
+    sourceHash: judgeSourceHash(runDirectory, samples),
     samples: samples.map((sample) => ({
       sampleId: sample.sampleId,
       category: sample.category,

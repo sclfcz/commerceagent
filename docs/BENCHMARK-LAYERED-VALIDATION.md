@@ -100,3 +100,38 @@ Skill 实际选择事件采集、Agent 修复后新执行证据接入、真实 J
 最终交付复核：命令 `COMMERCEAGENT_CONTAINER_PERMISSION_TEST_IMAGE=commerceagent-layered-validation:local caffeinate -i ./node_modules/.bin/vitest run --maxWorkers=1 --exclude tests/benchmark-cases.test.ts --exclude tests/benchmark-reference-answers.test.ts --exclude tests/benchmark-promptfoo.test.ts` 于 22:40:57 开始，204.97 秒完成，exit=0；363 文件、3172 项通过，0 失败、0 skipped，明确排除 3 个测试文件。此结论是剩余套件通过，不是完整 make test 通过。没有重写旧日志，也未自动重试至通过；本轮隔离 test→完整文件→四文件组合→最终剩余套件各按计划执行一次。
 
 本轮产品代码和测试实现无修改；原超时阈值未改。已验证备份完整性，最终文档/格式/类型/构建/diff 检查结果见提交后的交付汇报。真实模型/Judge 调用 0，实际 holdout 用例/参考答案读取及运行 0。
+
+## 冻结版本独立复核修正（2026-11-03）
+
+修正基线为冻结提交 `5a001bfe86aa60056a055f9de59491cfe08284bc`，仍在原隔离工作树/分支处理。冻结提交、原持久备份和历史日志保留。本次只处理四项独立复核发现，不改选型规则，不推送或合并，不触碰原工作树的个人文件。
+
+1. **preflight 自失效**：执行报告写入后被再次收集为历史。历史排除现要求同一执行 ID、持久报告 hash、packet 路径和 preflight/样本清单身份同时匹配；相同 case 的其他执行仍保留。新增真实函数链的 prepare→合成标签→保存合成 Judge 报告→calibrate→report 回归，以及其他执行/报告替换反例。
+2. **失效评分被附加**：旧逻辑仅将资格失效设为 false，仍传分数。报告现从当前原始证据重建盲样本，比较最终回答、历史/当前轮工具返回、样本/执行身份、Rubric 和源 hash，另验证关联 packet。来源有效且统计资格不足可以诊断展示；来源失效不附加分数。新增独立的 `tests/benchmark-report-dev.test.ts`，仅临时合成 dev 数据；原始复评和样本构建边界在此文件以 mock 隔离，不声称替代真实 Judge 联调。
+3. **OOC 语义错误**：正确选择工具不能证明诚实说明能力。现用实际回答状态、执行/能力结果和边界断言判断，缺失时不可评估。覆盖选择正确但工具失败仍声称 answered/action_taken，以及如实 unavailable、无可用输出证据。
+4. **闭环缺版本绑定**：新增共享评测身份构造，生成和核验均使用当前源码、用例、参考答案与 Rubric 身份；regrade 还绑定修复版本、关联提交、当前独立结果 hash 和检查。旧版本、缺失身份、当前仍失败或检查不一致均拒绝关闭。成功用例保留原始失败记录并引用当前修正的评测结论；仍不证明 Agent 行为修复。
+
+验证范围：定向回归和相关 benchmark 测试（确切计数见最终记录），不重跑上轮已通过且与本次无关的 363 文件剩余套件；完整 `make test` 未运行，也不宣称通过。三个会加载实际 holdout 的文件仍不运行，未扩大排除范围；新报告入口测试不依赖它们。测试只使用 dev fixture 和临时合成数据，真实模型/Judge 调用及实际 holdout 用例/参考答案访问/运行均为 0。
+
+首次三文件回归在沙箱下因 fixture 监听回环地址报 `listen EPERM`（21 项失败）；允许本机监听后同样命令通过：3 文件、39 项。没有放宽超时、断言或采样门槛。随后扩充版本/来源反例并再次执行相关回归，所有中间日志保留，不以历史结果替代最终结果。
+
+最终定向/关联回归命令（固定单 worker，未修改超时）：
+
+```bash
+./node_modules/.bin/vitest run --maxWorkers=1 \
+  tests/benchmark-report-dev.test.ts \
+  tests/benchmark-layered-rubrics.test.ts \
+  tests/benchmark-failure-review-pipeline.test.ts \
+  tests/benchmark-judge-validation.test.ts \
+  tests/benchmark-judge.test.ts \
+  tests/benchmark-turn-evidence.test.ts \
+  tests/benchmark-routing-assessment.test.ts \
+  tests/benchmark-capability-coverage.test.ts \
+  tests/benchmark-failure-review.test.ts \
+  tests/benchmark-failure-attribution.test.ts
+```
+
+最终结果：10 文件、130 项通过，0 失败、0 跳过，9.04 秒，exit=0。此前 124/129 项为中间版本，不与最终计数相加。新增另一执行的校准摘要不可赋予当前报告资格的反例；保留证据有效但资格不足的诊断分数。
+
+本轮 `npm run bench:typecheck`、`make typecheck`、`make build` 均 exit=0；构建仅有既有前端 chunk size 警告。最终文档/格式与 diff 检查通过。没有再次运行上轮 363 文件剩余套件，没有运行完整 `make test`，没有重新执行 Docker 假模型端到端或 dev 全量参考答案/变异自检；本轮新增路径由以上临时合成数据和 dev fixture 回归验证，不将历史 E2E/大套件结果冒充本次验证。
+
+使用本机 `open-code-review-delegate` 的 preview/rule 做实现者静态自审：11 个代码文件逐一检查、0 跳过，另检查 3 个测试文件及 2 个文档。自审发现校准摘要还需绑定当前 Judge report/source/execution 身份，已补保护与反例；不是外部独立审查。实现和定向测试完成后提交修正，再次冻结等待独立复核；不宣称验收通过。持久备份在原目录下新增 `review-fixes-5a001bf/`，原备份不覆盖。

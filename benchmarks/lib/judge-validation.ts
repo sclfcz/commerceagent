@@ -295,9 +295,11 @@ export function verifyJudgeValidationPreflightBinding(input: {
   independentReassessmentRevision: string | null;
   independentSourceHashes: Record<string, unknown>;
   sampleFileHash: string;
+  qualificationRequired?: boolean;
 }) {
   const { preflightHash, ...body } = input.binding;
-  const reasons = [...input.binding.reasons];
+  const qualificationRequired = input.qualificationRequired !== false;
+  const reasons = qualificationRequired ? [...input.binding.reasons] : [];
   if (hash(preflightBindingBody(body)) !== preflightHash)
     reasons.push('preflight_hash_mismatch');
   if (input.binding.runId !== input.runId)
@@ -319,10 +321,12 @@ export function verifyJudgeValidationPreflightBinding(input: {
   )
     reasons.push('independent_source_stale');
   if (
+    qualificationRequired &&
     hash([...input.priorUsedCaseIds].sort()) !==
-    input.binding.priorUsedCaseIdsHash
+      input.binding.priorUsedCaseIdsHash
   )
     reasons.push('fresh_case_history_changed');
-  if (!input.binding.ready) reasons.push('preflight_not_ready');
+  if (qualificationRequired && !input.binding.ready)
+    reasons.push('preflight_not_ready');
   return { valid: reasons.length === 0, reasons: [...new Set(reasons)] };
 }

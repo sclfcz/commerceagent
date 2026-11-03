@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { buildRegradeEvaluatorIdentity } from '../benchmarks/lib/regrade-identity.js';
 import { hash } from '../benchmarks/lib/contracts.js';
 import {
   assertBusinessCase,
@@ -30,7 +31,7 @@ afterEach(() => {
     fs.rmSync(root, { recursive: true, force: true });
 });
 
-async function savedAttempt() {
+async function savedAttempt(correction = false) {
   const root = fs.mkdtempSync(
     path.join(os.tmpdir(), 'failure-review-pipeline-'),
   );
@@ -46,7 +47,7 @@ async function savedAttempt() {
   )!;
   const observed = await executeReference(test, reference);
   const response = structuredClone(reference.response);
-  response.facts.net_refund = { value: 999, unit: 'USD' };
+  if (!correction) response.facts.net_refund = { value: 999, unit: 'USD' };
   response.answer += ' PRIVATE_REPLY_SENTINEL';
   const output = JSON.stringify(response);
   const business = assertBusinessCase(
@@ -63,8 +64,10 @@ async function savedAttempt() {
     executionIndex: 1,
     repetition: 1,
     measurementValid: true,
-    businessPass: business.pass,
-    businessChecks: business.checks,
+    businessPass: false,
+    businessChecks: correction
+      ? { ...business.checks, facts: false }
+      : business.checks,
   };
   write('summary.json', {
     split: 'dev',
@@ -109,7 +112,15 @@ async function savedAttempt() {
     measurementValidityGate: { passed: true },
     measurementValidAttempts: 1,
     businessPassedAttempts: 0,
-    results: [{ ...row, measurementFailure: null }],
+    results: [
+      {
+        ...row,
+        businessPass: business.pass,
+        businessChecks: business.checks,
+        caseContractStatus: 'current',
+        measurementFailure: null,
+      },
+    ],
   };
   vi.mocked(reassessPromptfoo).mockReturnValue(independent as any);
   const sourceFiles = [
@@ -127,7 +138,14 @@ async function savedAttempt() {
   const sourceBytes = Object.fromEntries(
     sourceFiles.map((file) => [file, fs.readFileSync(path.join(root, file))]),
   );
-  return { root, write, row, independent, sourceBytes };
+  return {
+    root,
+    write,
+    row,
+    independent,
+    sourceBytes,
+    evaluationIdentity: buildRegradeEvaluatorIdentity(test, reference),
+  };
 }
 
 test('writes an unresolved diagnostic, private template and anonymous summary without mutating evidence', async () => {
@@ -160,8 +178,29 @@ test('writes an unresolved diagnostic, private template and anonymous summary wi
     expect(fs.readFileSync(path.join(root, relative))).toEqual(bytes);
 });
 
-test('a failure closes only after a same-sample offline regrade and reference/mutation self-test', async () => {
-  const { root, write, row, sourceBytes } = await savedAttempt();
+test.each([
+  'valid',
+  'old_identity',
+  'old_case',
+  'old_evaluator',
+  'old_rubric',
+  'missing_rubric',
+  'missing_identity',
+  'wrong_version',
+  'wrong_commit',
+  'current_fails',
+  'checks_disagree',
+  'reassessment_changed',
+])('same-sample repair binding: %s', async (scenario) => {
+  const { root, write, row, sourceBytes, independent, evaluationIdentity } =
+    await savedAttempt(true);
+  if (scenario === 'current_fails') independent.results[0].businessPass = false;
+  const oldIdentity = { ...evaluationIdentity };
+  if (scenario === 'old_case') oldIdentity.currentCaseHash = 'old';
+  if (scenario === 'old_evaluator') oldIdentity.evaluatorHash = 'old';
+  if (scenario === 'old_rubric') oldIdentity.rubricHash = 'old';
+  if (scenario === 'missing_rubric')
+    delete (oldIdentity as Partial<typeof oldIdentity>).rubricVersion;
   const initial = await reviewFailures(root);
   const trace = readReviewArtifact(root, 'promptfoo-0001/trace.json');
   const sourceHashes = {
@@ -175,6 +214,7 @@ test('a failure closes only after a same-sample offline regrade and reference/mu
   };
   write('business.regraded.abcdef123456.json', {
     modelCalls: 0,
+    repairCommit: 'a'.repeat(40),
     referenceAndMutationSelfTest: {
       passed: true,
       cases: 50,
@@ -185,6 +225,22 @@ test('a failure closes only after a same-sample offline regrade and reference/mu
       {
         caseId: row.caseId,
         executionIndex: 1,
+        candidate: row.candidate,
+        evaluationIdentity:
+          scenario === 'missing_identity'
+            ? undefined
+            : scenario === 'old_identity'
+              ? { ...evaluationIdentity, referenceAnswerHash: 'old' }
+              : oldIdentity,
+        repairVersion: hash(evaluationIdentity),
+        independentResultHash:
+          scenario === 'reassessment_changed'
+            ? 'old'
+            : hash(independent.results[0]),
+        newChecks:
+          scenario === 'checks_disagree'
+            ? { facts: true }
+            : independent.results[0].businessChecks,
         oldBusinessPass: false,
         newBusinessPass: true,
         measurementValid: true,
@@ -212,8 +268,11 @@ test('a failure closes only after a same-sample offline regrade and reference/mu
         category: 'case_or_assertion_error',
         responsibleModule: 'case_assertion',
         action: 'correct_assertion',
-        repairVersion: '1.1.0',
-        associatedCommit: 'a'.repeat(40),
+        repairVersion:
+          scenario === 'wrong_version'
+            ? 'old-version'
+            : hash(evaluationIdentity),
+        associatedCommit: (scenario === 'wrong_commit' ? 'b' : 'a').repeat(40),
         status: 'resolved',
         sameSampleRegrade: regradeCitation,
         reviewer: 'human-reviewer',
@@ -230,6 +289,13 @@ test('a failure closes only after a same-sample offline regrade and reference/mu
       },
     ],
   });
+  if (scenario !== 'valid') {
+    await expect(
+      reviewFailures(root, { adjudicationsFile: 'completed.json' }),
+    ).rejects.toThrow('failure_review_same_sample_regrade_required');
+    expect(initial.report.failureRepairClosure.complete).toBe(false);
+    return;
+  }
   const confirmed = await reviewFailures(root, {
     adjudicationsFile: 'completed.json',
   });

@@ -1,5 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { createHash } from 'node:crypto';
+import { readBlindSampleSet, judgeSourceHash } from './judge.js';
+import { buildReviewEvidencePackage } from '../lib/judge.js';
 import { fileURLToPath } from 'node:url';
 import { hash, privateJson } from '../lib/contracts.js';
 import { reassessPromptfoo } from '../lib/reassess-promptfoo.js';
@@ -21,7 +25,7 @@ import {
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const benchmarkDirectory = path.join(repository, 'benchmarks');
 
-function loadCompletedJudgeCalibration(runDirectory: string) {
+export function loadCompletedJudgeCalibration(runDirectory: string) {
   const judgeRoot = path.join(runDirectory, 'judge');
   const latestFile = path.join(judgeRoot, 'latest-calibration.json');
   const empty = {
@@ -60,6 +64,78 @@ function loadCompletedJudgeCalibration(runDirectory: string) {
       hash(calibrationSummary) !== latest.summaryHash
     )
       throw new Error('judge_calibration_hash_mismatch');
+    // Rebuild from raw evidence/current contracts; saved report/summary hashes
+    // only prove immutability, not that the scores belong to today's answers.
+    const trusted = readBlindSampleSet(runDirectory).samples;
+    const samples = judgeReport.samples as Array<Record<string, any>>;
+    if (
+      !Array.isArray(samples) ||
+      !samples.length ||
+      new Set(samples.map((sample) => sample.sampleId)).size !==
+        samples.length ||
+      new Set(samples.map((sample) => sample.executionIndex)).size !==
+        samples.length
+    )
+      throw new Error('judge_score_sample_identity_invalid');
+    const boundSamples = samples.map((sample) => {
+      const current = trusted.find(
+        (item) =>
+          item.sampleId === sample.sampleId &&
+          item.executionIndex === sample.executionIndex &&
+          item.caseId === sample.caseId,
+      );
+      const traceFile = path.join(
+        runDirectory,
+        `promptfoo-${String(sample.executionIndex).padStart(4, '0')}`,
+        'trace.json',
+      );
+      if (
+        !current ||
+        current.rubricVersion !== sample.rubricVersion ||
+        !isDeepStrictEqual(
+          buildReviewEvidencePackage(current),
+          sample.reviewEvidencePackage,
+        ) ||
+        !isDeepStrictEqual(
+          buildReviewEvidencePackage(sample as never),
+          sample.reviewEvidencePackage,
+        ) ||
+        createHash('sha256')
+          .update(fs.readFileSync(traceFile))
+          .digest('hex') !== sample.sourceTraceHash
+      )
+        throw new Error('judge_score_evidence_stale');
+      return current;
+    });
+    if (judgeReport.sourceHash !== judgeSourceHash(runDirectory, boundSamples))
+      throw new Error('judge_score_source_stale');
+    if (
+      judgeReport.validationPreflight?.preflightFile &&
+      !verifyCalibrationPreflightArtifacts(
+        runDirectory,
+        judgeReport as never,
+        'source',
+      ).valid
+    )
+      throw new Error('judge_score_packet_source_stale');
+    const preflightValid = verifyCalibrationPreflightArtifacts(
+      runDirectory,
+      judgeReport as never,
+    ).valid;
+    if (
+      judgeReport.runId !== path.basename(runDirectory) ||
+      judgeReport.executionId !== latest.executionId ||
+      !Array.isArray(judgeReport.evaluations) ||
+      judgeReport.evaluations.length !== samples.length ||
+      new Set(
+        judgeReport.evaluations.map((row: Record<string, any>) => row.sampleId),
+      ).size !== samples.length ||
+      judgeReport.evaluations.some(
+        (row: Record<string, any>) =>
+          !samples.some((sample) => sample.sampleId === row.sampleId),
+      )
+    )
+      throw new Error('judge_score_report_identity_invalid');
     const evaluations = new Map(
       (judgeReport.evaluations ?? []).map((row: Record<string, any>) => [
         row.sampleId,
@@ -89,11 +165,16 @@ function loadCompletedJudgeCalibration(runDirectory: string) {
       });
     }
     return {
-      status: 'verified' as const,
+      status: 'evidence_valid' as const,
       eligibleForRanking:
         calibrationSummary.judgeEligibleForRanking === true &&
-        verifyCalibrationPreflightArtifacts(runDirectory, judgeReport as never)
-          .valid &&
+        calibrationSummary.calibratedScope?.judgeReportHash ===
+          hash(judgeReport) &&
+        calibrationSummary.calibratedScope?.sourceHash ===
+          judgeReport.sourceHash &&
+        calibrationSummary.calibratedScope?.executionId ===
+          judgeReport.executionId &&
+        preflightValid &&
         hash(
           fs
             .readFileSync(
@@ -172,6 +253,7 @@ export function createBenchmarkReport(runDirectory: string) {
       businessPass:
         typeof row.businessPass === 'boolean' ? row.businessPass : null,
       routingAssessment: row.capabilityCoverage?.routingAssessment,
+      actualStatus: row.actualStatus ?? null,
       judgeScores,
     });
     row.judgeLayerEvidence = {
@@ -179,6 +261,11 @@ export function createBenchmarkReport(runDirectory: string) {
       rubricVersionMatched: !!judgeScores,
       qualificationStatus: judgeQualification.status,
       judgeEligibleForRanking: judgeQualification.eligibleForRanking,
+      scoreUse: judgeScores
+        ? judgeQualification.eligibleForRanking
+          ? 'ranking_eligible'
+          : 'diagnostic_only'
+        : 'not_attached',
       deterministicPassAffected: false,
     };
   }

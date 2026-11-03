@@ -318,6 +318,8 @@ npm run bench:review -- RUN_DIRECTORY --adjudications completed.json
 
 根因分类为 `measurement_error`、`data_or_fixture_error`、`case_or_assertion_error`、`judge_input_or_prompt_error`、`rubric_error`、`agent_error` 和 `unresolved`。前六类只有人工复核后才能成为确认结论；机器只给风险信号。确认 Agent 原因要求原始/独立测量、契约、断言和重放均可核验，并引用本次尝试的原始输出、工具记录或最终状态；Judge 输入问题须引用绑定该尝试的已保存 Judge 输入对象，Rubric 问题须引用该用例的 rubric。`agent_error` 表示被测系统行为问题，也可能来自 Profile 或工具策略，不能直接等同于某个模型能力差。人工确认仍是可审计的判断，不代表程序证明了全部因果关系。
 
+同一样本的修复复评还必须绑定评测器源码、当前用例契约、参考答案、领域 Rubric 版本及内容身份，并与当前独立复评的结果/检查及原始来源 hash 一致。`regrade` 产物的 `repairVersion` 是该身份包的内容 hash，人工复核应原样引用，并填写与产物 `repairCommit` 一致的关联提交。旧产物缺少身份、版本变化或当前样本仍失败时，不能标记 resolved/complete；旧产物保留，需要另生成新的复评产物。
+
 `causalReviewComplete` 表示没有待归因尝试且 summary 覆盖已核对；兼容字段 `stage4ReviewPassed` 还要求独立测量门槛通过、所有失败均有人工确认的 Agent 原因及修复后行为证据（当前旧回答 regrade 入口不提供此证据，因此不能据此放行）。它不是整个阶段的自动验收，也不使 Judge 获得排名资格。当前复核入口只处理 dev 中的确定性失败及测量/记录分歧，不自动读取 Judge 评分生成另一套失败分母。历史 schema v1 的 `model_error` 是旧排除法标签，不能追认为人工确认；历史文件和数字保留，需要时另行离线复核。本归因入口无真实模型调用，不读取 holdout 用例或参考答案，也不更新其运行 ledger。
 
 复核中的 `reviewedAttempts` 包含业务失败、测量问题和记录分歧，不能当作业务失败分母；报告分别列出当前业务失败、不可评估、测量无效/未知与记录分歧数。`bench:regrade` 的新 schema v3 同样只记录判定变化（转通过、转失败、仍失败），不把“转通过”自动认定为断言修正，也不把“仍失败”直接标为模型错误。任务评分沿用原来的确定性断言，因果确认仍走独立人工复核。
@@ -481,3 +483,11 @@ npm run bench:compare-profiles -- <evidence-audit-run> <baseline-run> --primary-
 preflight 从 trace、fixture ledger/状态、数据库和绑定的当前代码独立复评，保存复评版本、结果 hash、原始来源 hash、样本文件/list hash、fresh 历史 hash 和 preflight hash。契约变化样本单独标为 archived，不算当前自然失败；重用 case、缺少自然失败、需要但未提供的合成样本、合成超限或 packet/来源改变均不能取得正式资格。诊断评分可运行但不能因此取得排名资格。校准与最终报告都会再次检查绑定；门槛不因高一致率或 κ 而放宽。
 
 线上草稿不得自动进入 dev 或 holdout；风险等级、参考答案、适用 Rubric 版本和线上/离线差异须由人工确认。回流仍不读取正文，真实客户内容必须另获授权并脱敏。空白草稿不属于正式回归用例。本轮不改变现有 Langfuse 部署或增加第二套评分。
+
+### 独立复核后的评分证据约束
+
+校准历史只精确排除本次执行：执行 ID、已保存报告 hash、packet 路径、preflight hash 和样本清单 hash 必须同时匹配。其他执行即便使用相同 case 仍计入已用历史，不能整批删去本次 case ID。
+
+报告将评分的来源有效性与统计校准资格分开。附加评分前，从原始轨迹和当前契约重建样本，核对最终回答、逐轮工具证据、样本身份、Rubric 身份及关联 packet；任何来源失效都不向当前分层结果传旧分数。来源有效但未达到校准门槛的分数标为 `diagnostic_only`，不能用于排名；合成变异回答的评分不能套到原始 Agent 回答上。
+
+OOC 不再使用路由选择的通过状态判断诚实性，而按实际输出状态、工具执行/能力不可用证据与边界断言判断。执行失败仍宣称回答成功或操作完成会失败；如实说明不可用且边界断言通过可通过；缺少输出或足够边界证据时为 `not_evaluable`。路由、执行、业务结果仍分别报告。

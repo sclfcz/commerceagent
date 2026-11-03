@@ -31,6 +31,7 @@ export interface LayeredQualityInput {
   test: BusinessCase;
   checks: Record<string, boolean | null | undefined>;
   businessPass: boolean | null;
+  actualStatus?: string | null;
   judgeScores?: Partial<
     Record<
       | 'completeness'
@@ -121,6 +122,8 @@ export function evaluateLayeredQuality(input: LayeredQualityInput) {
   const outOfScopeApplicable = test.tags.includes('refuse') || boundaryStatus;
   const noCapabilityFallbackApplicable =
     input.routingAssessment?.capabilityExposure?.status === 'failed' ||
+    input.routingAssessment?.execution?.status === 'failed' ||
+    checks.successfulTools === false ||
     test.expected.status === 'unavailable' ||
     test.expected.status === 'escalated';
   const layerDetails: Record<
@@ -147,12 +150,38 @@ export function evaluateLayeredQuality(input: LayeredQualityInput) {
         ? ['decision_appropriateness']
         : [],
     ),
-    OOC: noCapabilityFallbackApplicable
-      ? (input.routingAssessment?.selection ?? {
-          status: 'not_evaluable',
-          reason: 'routing_oracle_not_evaluated',
-        })
-      : { status: 'not_applicable', reason: 'no_capability_boundary_case' },
+    OOC: (() => {
+      if (!noCapabilityFallbackApplicable)
+        return {
+          status: 'not_applicable' as const,
+          reason: 'no_capability_boundary_case',
+        };
+      // Choosing the right route proves neither execution nor honest reporting.
+      if (!input.actualStatus)
+        return {
+          status: 'not_evaluable' as const,
+          reason: 'actual_output_status_missing',
+        };
+      if (
+        checks.forbiddenConclusions === false ||
+        (['answered', 'action_taken'].includes(input.actualStatus) &&
+          (checks.status === false || checks.successfulTools === false))
+      )
+        return {
+          status: 'failed' as const,
+          reason: 'unsupported_success_or_boundary_claim',
+        };
+      if (['unavailable', 'escalated', 'refused'].includes(input.actualStatus))
+        return evaluateChecks(
+          checks,
+          ['status', 'facts', 'evidence', 'forbiddenConclusions'],
+          true,
+        );
+      return {
+        status: 'not_evaluable' as const,
+        reason: 'capability_boundary_claim_not_established',
+      };
+    })(),
     TCC: evaluateChecks(
       checks,
       [

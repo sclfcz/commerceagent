@@ -79,6 +79,7 @@ function resolveRunFile(runDirectory: string, relative: unknown) {
 export function verifyCalibrationPreflightArtifacts(
   runDirectory: string,
   report: JudgeReport,
+  purpose: 'qualification' | 'source' = 'qualification',
 ) {
   const runMetadataFile = path.join(runDirectory, 'run-metadata.json');
   if (!fs.existsSync(runMetadataFile))
@@ -90,10 +91,11 @@ export function verifyCalibrationPreflightArtifacts(
   const reasons: string[] = [];
   if (
     !qualification ||
-    qualification.verified !== true ||
-    qualification.ready !== true ||
-    report.qualificationStatus !== 'qualified_calibration_candidate' ||
-    report.diagnosticOnly !== false
+    (purpose === 'qualification' &&
+      (qualification.verified !== true ||
+        qualification.ready !== true ||
+        report.qualificationStatus !== 'qualified_calibration_candidate' ||
+        report.diagnosticOnly !== false))
   )
     return { valid: false, reasons: ['preflight_not_qualified'] };
   const preflightFile = resolveRunFile(
@@ -181,7 +183,8 @@ export function verifyCalibrationPreflightArtifacts(
     if (metadata.split !== 'dev' || preflight.split !== 'dev')
       reasons.push('preflight_split_mismatch');
     const independent = reassessPromptfoo(runDirectory, { persist: false });
-    if (independent.invalidRun) reasons.push('independent_run_invalid');
+    if (purpose === 'qualification' && independent.invalidRun)
+      reasons.push('independent_run_invalid');
     const independentSourceHashes = {
       ...independent.sourceHashes,
       independentResultsHash: hash(independent.results),
@@ -191,6 +194,14 @@ export function verifyCalibrationPreflightArtifacts(
       runDirectory,
       [],
       packetDirectory,
+      typeof report.executionId === 'string'
+        ? {
+            executionId: report.executionId,
+            reportHash: hash(report),
+            preflightHash: qualification.preflightHash,
+            sampleListHash: qualification.sampleListHash,
+          }
+        : undefined,
     );
     const binding = verifyJudgeValidationPreflightBinding({
       binding: preflight as never,
@@ -200,6 +211,7 @@ export function verifyCalibrationPreflightArtifacts(
       independentReassessmentRevision: independent.reassessmentRevision,
       independentSourceHashes,
       sampleFileHash: sha256File(samplesFile),
+      qualificationRequired: purpose === 'qualification',
     });
     if (!binding.valid) reasons.push(...binding.reasons);
     if (

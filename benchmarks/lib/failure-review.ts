@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { buildRegradeEvaluatorIdentity } from './regrade-identity.js';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
@@ -269,6 +270,9 @@ export async function reviewFailures(
       './failure-attribution.ts',
       './failure-review-artifacts.ts',
       './cases.ts',
+      './regrade-identity.ts',
+      './layered-rubrics.ts',
+      '../scripts/regrade-business.ts',
       './reference-answers.ts',
       './reassess-promptfoo.ts',
       '../mcp-fixture-server/server.ts',
@@ -720,6 +724,29 @@ export async function reviewFailures(
         options.adjudicationsFile,
         evidenceRevision,
         observations,
+        new Map(
+          observations.flatMap((observation) => {
+            const test = current.find((item) => item.id === observation.caseId);
+            const reference = references.find(
+              (item) => item.caseId === observation.caseId,
+            );
+            return test && reference
+              ? [
+                  [
+                    observation.executionIndex,
+                    {
+                      evaluationIdentity: buildRegradeEvaluatorIdentity(
+                        test,
+                        reference,
+                      ),
+                      independentResult:
+                        independentRows.get(observation.executionIndex) ?? null,
+                    },
+                  ] as const,
+                ]
+              : [];
+          }),
+        ),
       )
     : null;
   const reviews = observations.map((row) => ({
@@ -795,6 +822,12 @@ export async function reviewFailures(
         independent?.invalidRun === false &&
         independent.measurementValidityGate.passed === true &&
         summaryCoverageVerified &&
+        reviews.every(
+          (row) =>
+            row.attribution.repairWorkflow?.status !== 'resolved' ||
+            (row.observedBusinessPass === true &&
+              row.evidence.measurementValid === true),
+        ) &&
         counts.unresolvedAttempts === 0 &&
         counts.repairStatuses.open === 0 &&
         counts.repairStatuses.reopened === 0 &&

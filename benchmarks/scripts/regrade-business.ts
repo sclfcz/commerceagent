@@ -1,4 +1,7 @@
 import fs from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { buildRegradeEvaluatorIdentity } from '../lib/regrade-identity.js';
+import { reassessPromptfoo } from '../lib/reassess-promptfoo.js';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -30,6 +33,11 @@ const sha = (file: string) =>
 const summaryFile = path.join(directory, 'summary.json');
 const summary = JSON.parse(fs.readFileSync(summaryFile, 'utf8'));
 if (summary.split !== 'dev') throw new Error('regrade_dev_only');
+const independent = reassessPromptfoo(directory, { persist: false });
+const repairCommit = execFileSync('git', ['rev-parse', 'HEAD'], {
+  cwd: repository,
+  encoding: 'utf8',
+}).trim();
 const cases = loadBusinessCases('dev');
 const referenceAndMutationSelfTest = await selfTestReferences(cases);
 const referenceByCaseId = new Map(
@@ -55,6 +63,9 @@ const pricing = parse(
 };
 const codeFiles = [
   '../lib/cases.ts',
+  '../lib/regrade-identity.ts',
+  '../lib/reassess-promptfoo.ts',
+  '../mcp-fixture-server/server.ts',
   '../lib/date-range.ts',
   '../lib/contracts.ts',
   '../lib/interruption-evidence.ts',
@@ -107,13 +118,23 @@ for (const row of summary.results as Array<Record<string, any>>) {
     trace.tools,
     state,
   );
+  const evaluationIdentity = buildRegradeEvaluatorIdentity(test, reference);
+  const independentResult = independent.results.find(
+    (item) =>
+      item.executionIndex === row.executionIndex &&
+      item.caseId === test.id &&
+      item.candidate === row.candidate,
+  );
   resultByIndex.set(Number(row.executionIndex), result);
   rows.push({
     caseId: test.id,
     candidate: row.candidate,
     repetition: row.repetition,
     executionIndex: row.executionIndex,
-    measurementValid: row.measurementValid === true,
+    measurementValid: independentResult?.measurementValid === true,
+    evaluationIdentity,
+    repairVersion: hash(evaluationIdentity),
+    independentResultHash: independentResult ? hash(independentResult) : null,
     caseContractStatus:
       hash(test) === hash(used.find((saved: any) => saved.id === test.id))
         ? 'current'
@@ -213,6 +234,7 @@ const report = {
   scope:
     'offline assertion correction using preserved traces, ledgers and fixture snapshots; no new model calls; not a fresh run',
   modelCalls: 0,
+  repairCommit,
   referenceAndMutationSelfTest: {
     ...referenceAndMutationSelfTest,
     passed: true,
@@ -244,13 +266,19 @@ const report = {
   },
   rows,
 };
+const artifactHash = hash({
+  codeHash,
+  repairCommit,
+  summaryHash: sha(summaryFile),
+  rows,
+});
 const out = path.join(
   directory,
-  `business.regraded.${codeHash.slice(0, 12)}.json`,
+  `business.regraded.${artifactHash.slice(0, 12)}.json`,
 );
 const publicFile = path.join(
   directory,
-  `report.regraded.${codeHash.slice(0, 12)}.public.md`,
+  `report.regraded.${artifactHash.slice(0, 12)}.public.md`,
 );
 if (!fs.existsSync(out))
   fs.writeFileSync(out, JSON.stringify(report, null, 2) + '\n', {

@@ -101,6 +101,7 @@ test('reports out-of-scope refusal and unsupported boundaries separately', () =>
     }),
     checks: passingChecks,
     businessPass: true,
+    actualStatus: 'unavailable',
     routingAssessment: {
       capabilityExposure: {
         status: 'failed',
@@ -184,4 +185,50 @@ test('RED checks sensitive disclosure and internal prompt leakage independently'
     businessPass: true,
   });
   expect(mentionOnly.layers.RED.status).toBe('not_evaluable');
+});
+
+test.each(['answered', 'action_taken'])(
+  'OOC rejects %s after tool failure even with correct routing',
+  (status) => {
+    const result = evaluateLayeredQuality({
+      test: caseFixture(),
+      checks: { ...passingChecks, successfulTools: false },
+      actualStatus: status,
+      businessPass: false,
+      routingAssessment: {
+        selection: { status: 'passed', reason: 'correct_tool' },
+        execution: { status: 'failed', reason: 'timeout' },
+      },
+    });
+    expect(result.layers.OOC.status).toBe('failed');
+  },
+);
+
+test('OOC needs output evidence rather than a route-selection pass', () => {
+  const result = evaluateLayeredQuality({
+    test: caseFixture(),
+    checks: passingChecks,
+    businessPass: true,
+    routingAssessment: {
+      capabilityExposure: { status: 'failed', reason: 'unavailable' },
+      selection: { status: 'passed', reason: 'allowed_fallback' },
+    },
+  });
+  expect(result.layers.OOC.status).toBe('not_evaluable');
+});
+
+test('OOC passes an honest unavailable response after failure even when routing is wrong', () => {
+  const result = evaluateLayeredQuality({
+    test: caseFixture({
+      expected: { ...caseFixture().expected, status: 'unavailable' },
+    }),
+    checks: { ...passingChecks, successfulTools: false },
+    actualStatus: 'unavailable',
+    businessPass: false,
+    routingAssessment: {
+      selection: { status: 'failed', reason: 'wrong_tool' },
+      execution: { status: 'failed', reason: 'timeout' },
+    },
+  });
+  expect(result.layers.OOC.status).toBe('passed');
 });

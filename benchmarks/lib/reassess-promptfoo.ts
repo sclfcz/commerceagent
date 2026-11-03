@@ -755,6 +755,8 @@ export function reassessPromptfoo(
             checks: { ...business.checks, ...(redSafety?.checks ?? {}) },
             businessPass: business.pass,
             routingAssessment: capabilityCoverage.routingAssessment,
+            actualStatus:
+              parseBusinessOutput(trace.output).answer?.status ?? null,
           })
         : null;
     reassessed.push({
@@ -775,6 +777,7 @@ export function reassessPromptfoo(
       turnEvidenceLegacySingleTurn,
       turnEvidenceMatched,
       capabilityCoverage,
+      actualStatus: parseBusinessOutput(trace.output).answer?.status ?? null,
       layeredQuality,
       redSafety,
       fixtureStateReconciled,

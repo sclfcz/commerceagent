@@ -1,5 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { hash } from './contracts.js';
+
+export interface CurrentJudgeExecution {
+  executionId: string;
+  reportHash: string;
+  preflightHash: string;
+  sampleListHash: string;
+}
 
 function readRunSplit(runDirectory: string): 'dev' | 'holdout' {
   const file = path.join(runDirectory, 'run-metadata.json');
@@ -16,6 +24,7 @@ function readRunSplit(runDirectory: string): 'dev' | 'holdout' {
 function collectJudgeDirectoryCaseIds(
   judgeDirectory: string,
   excludedPacketDirectory?: string,
+  currentExecution?: CurrentJudgeExecution,
 ) {
   const caseIds = new Set<string>();
   const executions = path.join(judgeDirectory, 'executions');
@@ -28,9 +37,29 @@ function collectJudgeDirectoryCaseIds(
       );
       if (!fs.existsSync(reportFile)) continue;
       const report = JSON.parse(fs.readFileSync(reportFile, 'utf8')) as {
+        runId?: string;
+        executionId?: string;
+        validationPreflight?: Record<string, unknown>;
         split?: unknown;
         samples?: Array<{ caseId?: unknown }>;
       };
+      // Exclude only the persisted report of this exact execution and packet.
+      // Another execution of the same case remains history, even in this run.
+      const binding = report.validationPreflight;
+      if (
+        currentExecution &&
+        excludedPacketDirectory &&
+        executionId === currentExecution.executionId &&
+        report.executionId === executionId &&
+        report.runId === path.basename(path.dirname(judgeDirectory)) &&
+        hash(report) === currentExecution.reportHash &&
+        binding?.preflightHash === currentExecution.preflightHash &&
+        binding?.sampleListHash === currentExecution.sampleListHash &&
+        typeof binding?.packetDirectory === 'string' &&
+        path.resolve(path.dirname(judgeDirectory), binding.packetDirectory) ===
+          path.resolve(excludedPacketDirectory)
+      )
+        continue;
       if (report.split !== 'dev')
         throw new Error('judge_validation_non_dev_history_rejected');
       if (!Array.isArray(report.samples) || report.samples.length === 0)
@@ -84,6 +113,7 @@ export function collectPreviouslyUsedCaseIds(
   sourceRunDirectory: string,
   explicitRuns: string[] = [],
   excludedPacketDirectory?: string,
+  currentExecution?: CurrentJudgeExecution,
 ) {
   if (readRunSplit(sourceRunDirectory) !== 'dev')
     throw new Error('judge_validation_dev_run_required');
@@ -112,6 +142,9 @@ export function collectPreviouslyUsedCaseIds(
       judgeDirectory,
       path.resolve(runDirectory) === path.resolve(sourceRunDirectory)
         ? excludedPacketDirectory
+        : undefined,
+      path.resolve(runDirectory) === path.resolve(sourceRunDirectory)
+        ? currentExecution
         : undefined,
     );
     ids.forEach((id) => usedCaseIds.add(id));

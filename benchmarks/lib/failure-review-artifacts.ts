@@ -6,6 +6,7 @@ import type {
   EvidenceCitation,
   HumanAdjudication,
 } from './failure-attribution.js';
+import { hash } from './contracts.js';
 import { RESPONSIBLE_MODULES } from './failure-attribution.js';
 
 export function safeArtifactPath(root: string, relative: string): string {
@@ -101,6 +102,13 @@ export function readAdjudications(
     candidate: string;
     caseId: string;
   }>,
+  regradeBindings: Map<
+    number,
+    {
+      evaluationIdentity: Record<string, unknown>;
+      independentResult: Record<string, any> | null;
+    }
+  > = new Map(),
 ) {
   const artifact = readReviewArtifact(root, relative);
   const document = artifact.data as Record<string, any> | null;
@@ -228,7 +236,25 @@ export function readAdjudications(
         const parts = citation.pointer.slice(1).split('/');
         const rowValue = resolved.value as Record<string, any> | undefined;
         const selfTest = resolved.document?.referenceAndMutationSelfTest;
+        const binding = regradeBindings.get(attempt.executionIndex);
+        const independent = binding?.independentResult;
         sameSampleRegradeVerified =
+          !!binding &&
+          !!independent &&
+          independent.caseId === attempt.caseId &&
+          independent.candidate === attempt.candidate &&
+          independent.businessPass === true &&
+          independent.measurementValid === true &&
+          rowValue?.candidate === attempt.candidate &&
+          isDeepStrictEqual(
+            rowValue?.evaluationIdentity,
+            binding.evaluationIdentity,
+          ) &&
+          row.repairVersion === hash(binding.evaluationIdentity) &&
+          rowValue?.repairVersion === row.repairVersion &&
+          resolved.document?.repairCommit === row.associatedCommit &&
+          rowValue?.independentResultHash === hash(independent) &&
+          isDeepStrictEqual(rowValue?.newChecks, independent.businessChecks) &&
           citation.artifact.startsWith('business.regraded.') &&
           parts[0] === 'rows' &&
           rowValue?.caseId === attempt.caseId &&
