@@ -160,19 +160,62 @@ test('writes an unresolved diagnostic, private template and anonymous summary wi
     expect(fs.readFileSync(path.join(root, relative))).toEqual(bytes);
 });
 
-test('human evidence confirms an Agent cause in a separate immutable revision, never changes grading', async () => {
+test('a failure closes only after a same-sample offline regrade and reference/mutation self-test', async () => {
   const { root, write, row, sourceBytes } = await savedAttempt();
   const initial = await reviewFailures(root);
   const trace = readReviewArtifact(root, 'promptfoo-0001/trace.json');
+  const sourceHashes = {
+    trace: trace.sha256,
+    ledger: readReviewArtifact(root, 'promptfoo-0001/fixture.jsonl').sha256,
+    fixture: readReviewArtifact(root, 'promptfoo-0001/fixture-snapshot.json')
+      .sha256,
+    state: readReviewArtifact(root, 'promptfoo-0001/fixture-state.json').sha256,
+    originalResult: readReviewArtifact(root, 'promptfoo-0001/result.json')
+      .sha256,
+  };
+  write('business.regraded.abcdef123456.json', {
+    modelCalls: 0,
+    referenceAndMutationSelfTest: {
+      passed: true,
+      cases: 50,
+      referencesPassed: 50,
+      rejectedMutations: 689,
+    },
+    rows: [
+      {
+        caseId: row.caseId,
+        executionIndex: 1,
+        oldBusinessPass: false,
+        newBusinessPass: true,
+        measurementValid: true,
+        sourceHashes,
+      },
+    ],
+  });
+  const regrade = readReviewArtifact(
+    root,
+    'business.regraded.abcdef123456.json',
+  );
+  const regradeCitation = {
+    artifact: 'business.regraded.abcdef123456.json',
+    sha256: regrade.sha256,
+    pointer: '/rows/0',
+  };
   write('completed.json', {
-    schemaVersion: 1,
+    schemaVersion: 2,
     evidenceRevision: initial.report.evidenceRevision,
     reviews: [
       {
         executionIndex: 1,
         candidate: row.candidate,
         caseId: row.caseId,
-        category: 'agent_error',
+        category: 'case_or_assertion_error',
+        responsibleModule: 'case_assertion',
+        action: 'correct_assertion',
+        repairVersion: '1.1.0',
+        associatedCommit: 'a'.repeat(40),
+        status: 'resolved',
+        sameSampleRegrade: regradeCitation,
         reviewer: 'human-reviewer',
         rationale:
           'The returned order and policy support 108, while the output says 999.',
@@ -182,6 +225,7 @@ test('human evidence confirms an Agent cause in a separate immutable revision, n
             sha256: trace.sha256,
             pointer: '/output',
           },
+          regradeCitation,
         ],
       },
     ],
@@ -193,8 +237,13 @@ test('human evidence confirms an Agent cause in a separate immutable revision, n
   expect(confirmed.report).toMatchObject({
     confirmedAttempts: 1,
     unresolvedAttempts: 0,
-    stage4ReviewPassed: true,
-    categories: { agent_error: 1 },
+    stage4ReviewPassed: false,
+    categories: { case_or_assertion_error: 1 },
+    failureRepairClosure: {
+      repairsResolved: 1,
+      sameSampleRegradesVerified: 1,
+      complete: true,
+    },
   });
   expect(
     JSON.parse(fs.readFileSync(initial.file, 'utf8')).categories.agent_error,
@@ -308,12 +357,18 @@ test('changing evidence invalidates a previously completed human review', async 
   const initial = await reviewFailures(root);
   const source = readReviewArtifact(root, 'promptfoo-0001/trace.json');
   write('completed.json', {
-    schemaVersion: 1,
+    schemaVersion: 2,
     evidenceRevision: initial.report.evidenceRevision,
     reviews: [
       {
         ...row,
         category: 'agent_error',
+        responsibleModule: 'agent_profile',
+        action: 'investigate_profile',
+        repairVersion: null,
+        associatedCommit: null,
+        status: 'open',
+        sameSampleRegrade: null,
         reviewer: 'human',
         rationale: 'Verified the amount.',
         evidence: [

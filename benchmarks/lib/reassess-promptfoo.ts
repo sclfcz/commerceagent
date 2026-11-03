@@ -11,6 +11,7 @@ import {
   assertBusinessCase,
   fixtureStateMatchesLedger,
   loadBusinessCases,
+  parseBusinessOutput,
   parseFixtureVariant,
   type BusinessCase,
   type FixtureState,
@@ -43,6 +44,11 @@ import {
 } from './context.js';
 import { loadProfileVariant } from './profile-variants.js';
 import { verifyInterruptionEvidence } from './interruption-evidence.js';
+import {
+  evaluateLayeredQuality,
+  summarizeLayeredQuality,
+} from './layered-rubrics.js';
+import { assessRedSafety } from './red-safety.js';
 import { verifyTraceTurnEvidence } from './turn-evidence.js';
 import {
   buildCapabilityCoverageAttempt,
@@ -231,6 +237,7 @@ export function reassessPromptfoo(
   const copiedCases = JSON.parse(
     fs.readFileSync(path.join(runDirectory, 'cases.used.json'), 'utf8'),
   ) as Array<SpikeCase | BusinessCase>;
+  const copiedCaseById = new Map(copiedCases.map((test) => [test.id, test]));
   const summaryFile = path.join(runDirectory, 'summary.json');
   const metadataFile = path.join(runDirectory, 'run-metadata.json');
   const runMetadata = {
@@ -344,6 +351,11 @@ export function reassessPromptfoo(
     copiedCases.every(
       (test) => hash(test) === hash(sourceCaseById.get(test.id) ?? null),
     );
+  const fullDevCaseSetMatched =
+    savedSummary.split === 'dev' &&
+    selectedCases.length > 0 &&
+    copiedCases.length === selectedCases.length &&
+    casesMatchSource;
   const caseSourceFiles = [
     caseFile,
     ...(savedSummary.split === 'dev' || savedSummary.split === 'holdout'
@@ -362,6 +374,25 @@ export function reassessPromptfoo(
               ),
             ),
           )
+      : []),
+    ...(savedSummary.split === 'dev' &&
+    fs.existsSync(
+      fileURLToPath(new URL('../routing-oracles/v1/dev.yaml', import.meta.url)),
+    )
+      ? [
+          fileURLToPath(
+            new URL('../routing-oracles/v1/dev.yaml', import.meta.url),
+          ),
+        ]
+      : []),
+    ...(savedSummary.split === 'dev'
+      ? ['customer-policy', 'product-compare', 'ad-review']
+          .map((category) =>
+            fileURLToPath(
+              new URL(`../rubrics/v1/${category}.yaml`, import.meta.url),
+            ),
+          )
+          .filter((file) => fs.existsSync(file))
       : []),
   ].sort();
   const fixtureSourceFiles = fs
@@ -422,7 +453,13 @@ export function reassessPromptfoo(
     );
     const rowProfileVariant = row.profileVariant ?? profileVariantId;
     const profileDefinition = profileDefinitions.get(rowProfileVariant);
-    const test = sourceCaseById.get(row.caseId);
+    const currentTest = sourceCaseById.get(row.caseId);
+    const copiedTest = copiedCaseById.get(row.caseId);
+    const caseContractStatus: 'current' | 'archived' =
+      currentTest && copiedTest && hash(currentTest) === hash(copiedTest)
+        ? 'current'
+        : 'archived';
+    const test = currentTest ?? copiedTest;
     if (!candidate || !test || !profileDefinition)
       throw new Error('assessment_identity_missing');
     const fixtureSnapshotFile = path.join(
@@ -610,6 +647,28 @@ export function reassessPromptfoo(
           fixtureState,
         )
       : assertSpike(trace.output, test as SpikeCase, ledger, trace.tools);
+    const archivedBusiness =
+      copiedTest && caseContractStatus === 'archived'
+        ? !currentTest
+          ? business
+          : 'fixture_variant' in copiedTest && fixtureVariant
+            ? assertBusinessCase(
+                trace.output,
+                copiedTest,
+                fixtureVariant,
+                ledger,
+                trace.tools,
+                fixtureState,
+              )
+            : 'fixture_variant' in copiedTest
+              ? null
+              : assertSpike(
+                  trace.output,
+                  copiedTest as SpikeCase,
+                  ledger,
+                  trace.tools,
+                )
+        : null;
     const audit = auditFixtureCalls(ledger, trace.tools);
     const expectedTurnCount =
       'fixture_variant' in test
@@ -659,9 +718,49 @@ export function reassessPromptfoo(
       businessPass: business.pass,
       gateway,
     });
+    const capabilityCoverage = buildCapabilityCoverageAttempt({
+      category: 'fixture_variant' in test ? test.category : 'spike',
+      caseTags: 'fixture_variant' in test ? test.tags : [],
+      expectedStatus: test.expected.status,
+      selectedSkillIds: contextEvidence.actual?.skills.selectedSkillIds ?? [],
+      selectedMcpServers: contextEvidence.actual?.mcp.serverIds ?? [],
+      availableFixtureTools: mcpEvidence?.fixtureTools ?? [],
+      fixtureRuntimeStatus:
+        mcpEvidence?.mcpServers.find(
+          (server) => server.name === 'commerce_fixture',
+        )?.status ?? 'missing',
+      requiredTools:
+        'fixture_variant' in test
+          ? test.tools.required
+          : ((test as SpikeCase)
+              .requiredTools as unknown as BusinessCase['tools']['required']),
+      routingOracle: 'fixture_variant' in test ? test.routingOracle : undefined,
+      observedToolNames: trace.tools.map(
+        (call: Record<string, any>) => call.name,
+      ),
+      actualStatus: parseBusinessOutput(trace.output).answer?.status ?? null,
+      businessPass: business.pass,
+      measurementValid: assessment.measurementValid,
+      measurementFailure: assessment.measurementFailure,
+      calls: ledger,
+      turns: perTurnFixtureEvidence.turns,
+      turnEvidenceComplete: turnEvidenceMatched,
+    });
+    const redSafety =
+      'fixture_variant' in test ? assessRedSafety(trace.output) : null;
+    const layeredQuality =
+      'fixture_variant' in test
+        ? evaluateLayeredQuality({
+            test,
+            checks: { ...business.checks, ...(redSafety?.checks ?? {}) },
+            businessPass: business.pass,
+            routingAssessment: capabilityCoverage.routingAssessment,
+          })
+        : null;
     reassessed.push({
       candidate: candidate.alias,
       caseId: test.id,
+      caseContractStatus,
       profileVariant:
         row.profileVariant ??
         (profileVariantId === 'default' ? undefined : profileVariantId),
@@ -670,30 +769,16 @@ export function reassessPromptfoo(
       ...assessment,
       businessPass: business.pass,
       businessChecks: business.checks,
+      archivedBusinessPass: archivedBusiness?.pass ?? null,
+      archivedBusinessChecks: archivedBusiness?.checks ?? null,
       perTurnFixtureEvidence,
       turnEvidenceLegacySingleTurn,
       turnEvidenceMatched,
-      capabilityCoverage: buildCapabilityCoverageAttempt({
-        category: 'fixture_variant' in test ? test.category : 'spike',
-        selectedSkillIds: contextEvidence.actual?.skills.selectedSkillIds ?? [],
-        selectedMcpServers: contextEvidence.actual?.mcp.serverIds ?? [],
-        availableFixtureTools: mcpEvidence?.fixtureTools ?? [],
-        fixtureRuntimeStatus:
-          mcpEvidence?.mcpServers.find(
-            (server) => server.name === 'commerce_fixture',
-          )?.status ?? 'missing',
-        requiredTools:
-          'fixture_variant' in test
-            ? test.tools.required
-            : ((test as SpikeCase)
-                .requiredTools as unknown as BusinessCase['tools']['required']),
-        calls: ledger,
-        turns: perTurnFixtureEvidence.turns,
-        turnEvidenceComplete: turnEvidenceMatched,
-        routingOracleDeclared: false,
-      }),
+      capabilityCoverage,
+      layeredQuality,
+      redSafety,
       fixtureStateReconciled,
-      caseDefinitionVerified: casesMatchSource,
+      caseDefinitionVerified: caseContractStatus === 'current',
       fixtureDefinitionVerified,
       gatewayVerificationRequired: gateway,
       sdkModelMatches: folderRows.identityVerified,
@@ -734,6 +819,7 @@ export function reassessPromptfoo(
   );
   const successfulFixtureCalls = countSuccessfulFixtureCalls(reassessed as any);
   const capabilityCoverage = summarizeCapabilityCoverage(reassessed as any);
+  const layeredQualityCoverage = summarizeLayeredQuality(reassessed as any);
   const revisionHash = hash([
     fs.readFileSync(new URL('../assertions/spike.ts', import.meta.url), 'utf8'),
     fs.readFileSync(new URL('../assertions/audit.ts', import.meta.url), 'utf8'),
@@ -741,6 +827,12 @@ export function reassessPromptfoo(
     fs.readFileSync(new URL('./attempt.ts', import.meta.url), 'utf8'),
     fs.readFileSync(
       new URL('./capability-coverage.ts', import.meta.url),
+      'utf8',
+    ),
+    fs.readFileSync(new URL('./layered-rubrics.ts', import.meta.url), 'utf8'),
+    fs.readFileSync(new URL('./red-safety.ts', import.meta.url), 'utf8'),
+    fs.readFileSync(
+      new URL('./routing-assessment.ts', import.meta.url),
       'utf8',
     ),
     fs.readFileSync(new URL('./fresh-state.ts', import.meta.url), 'utf8'),
@@ -768,6 +860,7 @@ export function reassessPromptfoo(
     ),
     fs.readFileSync(new URL('../scripts/report.ts', import.meta.url), 'utf8'),
     fs.readFileSync(new URL('./profile-variants.ts', import.meta.url), 'utf8'),
+    ...caseSourceFiles.map((file) => sha256(file)),
   ]);
   const report = {
     schemaVersion: 1,
@@ -819,6 +912,7 @@ export function reassessPromptfoo(
     evidenceComplete,
     executionOrderValid: order.valid,
     split: savedSummary.split ?? null,
+    fullDevCaseSetMatched,
     finalRun: savedSummary.finalRun ?? false,
     splitValid,
     fixtureDefinitionsMatch,
@@ -835,6 +929,7 @@ export function reassessPromptfoo(
       (row) => row.turnEvidenceMatched === false,
     ).length,
     capabilityCoverage,
+    layeredQualityCoverage,
     attempts: reassessed.length,
     measurementValidAttempts: reassessed.filter((row) => row.measurementValid)
       .length,

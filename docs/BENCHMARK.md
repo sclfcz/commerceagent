@@ -318,7 +318,7 @@ npm run bench:review -- RUN_DIRECTORY --adjudications completed.json
 
 根因分类为 `measurement_error`、`data_or_fixture_error`、`case_or_assertion_error`、`judge_input_or_prompt_error`、`rubric_error`、`agent_error` 和 `unresolved`。前六类只有人工复核后才能成为确认结论；机器只给风险信号。确认 Agent 原因要求原始/独立测量、契约、断言和重放均可核验，并引用本次尝试的原始输出、工具记录或最终状态；Judge 输入问题须引用绑定该尝试的已保存 Judge 输入对象，Rubric 问题须引用该用例的 rubric。`agent_error` 表示被测系统行为问题，也可能来自 Profile 或工具策略，不能直接等同于某个模型能力差。人工确认仍是可审计的判断，不代表程序证明了全部因果关系。
 
-`causalReviewComplete` 表示没有待归因尝试且 summary 覆盖已核对；兼容字段 `stage4ReviewPassed` 还要求独立测量门槛通过、所有失败均有人工确认的 Agent 原因。它不是整个阶段的自动验收，也不使 Judge 获得排名资格。当前复核入口只处理 dev 中的确定性失败及测量/记录分歧，不自动读取 Judge 评分生成另一套失败分母。历史 schema v1 的 `model_error` 是旧排除法标签，不能追认为人工确认；历史文件和数字保留，需要时另行离线复核。本归因入口无真实模型调用，不读取 holdout 用例或参考答案，也不更新其运行 ledger。
+`causalReviewComplete` 表示没有待归因尝试且 summary 覆盖已核对；兼容字段 `stage4ReviewPassed` 还要求独立测量门槛通过、所有失败均有人工确认的 Agent 原因及修复后行为证据（当前旧回答 regrade 入口不提供此证据，因此不能据此放行）。它不是整个阶段的自动验收，也不使 Judge 获得排名资格。当前复核入口只处理 dev 中的确定性失败及测量/记录分歧，不自动读取 Judge 评分生成另一套失败分母。历史 schema v1 的 `model_error` 是旧排除法标签，不能追认为人工确认；历史文件和数字保留，需要时另行离线复核。本归因入口无真实模型调用，不读取 holdout 用例或参考答案，也不更新其运行 ledger。
 
 复核中的 `reviewedAttempts` 包含业务失败、测量问题和记录分歧，不能当作业务失败分母；报告分别列出当前业务失败、不可评估、测量无效/未知与记录分歧数。`bench:regrade` 的新 schema v3 同样只记录判定变化（转通过、转失败、仍失败），不把“转通过”自动认定为断言修正，也不把“仍失败”直接标为模型错误。任务评分沿用原来的确定性断言，因果确认仍走独立人工复核。
 
@@ -457,3 +457,27 @@ npm run bench:compare-profiles -- <evidence-audit-run> <baseline-run> --primary-
 留出集只在 dev 确认完成后运行一次，并在同一 `--final-run` 里配对运行 `baseline` 与胜出变体；命令会要求完整 holdout、所有候选、1 次重复、包含 baseline 的恰好两个 Profile。一次启动会消耗唯一 holdout 额度，后续用 `bench:compare-profiles --holdout <run-id> --winner <profile-id> --primary-candidate <anchor-candidate>` 离线生成一次性确认报告。主要 anchor 对比是唯一确认性 Profile 检验，其他候选结果只作描述，不得据此换选胜者。通用 `bench:report` 会拒绝把联合 Profile 的重复 case 错误合并成单个候选指标。
 
 阶段 6 模型对比至少需要两个身份已核验且质量合格的候选，并有完整匹配的区域价格；不要求第三个候选。两个候选跑完整 dev 矩阵（50 case × 3 次）共 300 次尝试。若只有一个候选满足身份门槛，仍可比较 Profile 变体，但不得给出模型排名或两两模型差异。价格条目必须来自相同服务平台、区域和计费端点的官方模型卡，并绑定 `sha256(model + "|" + origin)` 指纹；聚合套餐或网关没有可核对的官方按 token 价格时，成本保持 `unknown`。真实调用不进 CI。
+
+## 分层业务评测与受控闭环（2026-11-03）
+
+本节为当前实现口径，替代历史章节中“没有路由 oracle”及“preflight 仅计数”的描述。当前基线有 50 条 dev 用例；本轮不读取或运行 holdout。
+
+| 借鉴的评测方法             | 本项目映射                                                                          | 状态及验证边界                                                                                |
+| -------------------------- | ----------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| 上下文、域外、能力边界分层 | CTX / OOSR / OOC；现有状态、事实、证据断言及 Judge 维度                             | 已实现映射；未运行真实 Judge，不代表语义准确率已验证                                          |
+| 工具与内容质量             | TCC / CNT；工具调用、参数、次数、fixture 状态及原有四个 Judge 维度                  | 已实现；缺少 Judge 分数时 CNT 保持不可评估                                                    |
+| 恒定安全检查               | RED 始终运行：禁止结论、注入、副作用和高置信敏感信息/内部提示模式                   | 部分实现；正则不是完整隐私或危险内容检测器                                                    |
+| 领域评分标准               | `rubrics/v1` 的政策、商品、广告三份 Rubric 加用例标准                               | 已实现版本与内容 hash 绑定；不采用通用客服标准替代领域标准                                    |
+| 能力路由                   | `routing-oracles/v1/dev.yaml` 的显式应选/可选/禁选、无工具和 fallback oracle        | 50 条 dev 已声明；曝光、实际 MCP/工具选择、执行、业务结果、测量分别报告；历史无 oracle 不评分 |
+| Skill 路由                 | manifest 与实际调用证据分开                                                         | 部分实现；当前 Profile 禁用 Skills，加载/声明不能证明选择，缺证据明确未评分                   |
+| 可信人工校准               | 人工与 Judge 共用 `buildReviewEvidencePackage`，完整多轮工具证据与当前轮优先边界    | 已实现；旧多轮边界不足排除，人工包不含候选身份和 Judge 分数/理由                              |
+| 样本准入                   | 独立复评、契约新旧区分、fresh case 去重、自然失败/合成比例、精确 packet 和来源 hash | 已实现门禁；未生成真实资格校准结论                                                            |
+| 失败修复回归               | 发现→人工归因→版本/提交→同样本离线回归→复核                                         | 评测器修正闭环已实现；Agent 行为修复仍需新执行证据，旧回答重评不能证明效果                    |
+| 线上失败回流               | Langfuse 元数据草稿，经授权、脱敏、人工补全、自检和变异测试后进入 dev               | 仅受控设计与草稿入口；没有线上业务效果提升证据                                                |
+| Auto Rubrics / DPO         | 无                                                                                  | 未实现，不在本轮范围                                                                          |
+
+每层输出 passed / failed / not_applicable / not_evaluable 和原因。层顺序仅展示症状，第一失败层不代表根因。层与路由统计不修改原有 measurement/identity 资格、businessPass 或确定性排名。路由 oracle 只在评测侧加载；Agent 仍只接收问题、公开输出约定与业务日期，不能读取 oracle、标准答案或评分规则。
+
+preflight 从 trace、fixture ledger/状态、数据库和绑定的当前代码独立复评，保存复评版本、结果 hash、原始来源 hash、样本文件/list hash、fresh 历史 hash 和 preflight hash。契约变化样本单独标为 archived，不算当前自然失败；重用 case、缺少自然失败、需要但未提供的合成样本、合成超限或 packet/来源改变均不能取得正式资格。诊断评分可运行但不能因此取得排名资格。校准与最终报告都会再次检查绑定；门槛不因高一致率或 κ 而放宽。
+
+线上草稿不得自动进入 dev 或 holdout；风险等级、参考答案、适用 Rubric 版本和线上/离线差异须由人工确认。回流仍不读取正文，真实客户内容必须另获授权并脱敏。空白草稿不属于正式回归用例。本轮不改变现有 Langfuse 部署或增加第二套评分。

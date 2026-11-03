@@ -98,6 +98,12 @@ const human: HumanAdjudication = {
       pointer: '/output',
     },
   ],
+  responsibleModule: 'agent_profile',
+  action: 'tighten_profile_prompt',
+  repairVersion: null,
+  associatedCommit: null,
+  status: 'open',
+  sameSampleRegrade: null,
 };
 
 test('passing evaluator self-tests cannot prove an Agent root cause', () => {
@@ -230,6 +236,9 @@ test('a human can record uncertainty with evidence without confirming a root cau
     {
       ...human,
       category: 'unresolved',
+      responsibleModule: 'unresolved',
+      action: 'needs_investigation',
+      status: 'unresolved',
       rationale:
         'Evidence does not establish whether the rubric or answer is wrong.',
     },
@@ -354,7 +363,7 @@ test('adjudications reject stale revisions, swapped subjects, duplicate rows and
   const put = (reviews: unknown[], evidenceRevision = 'revision') =>
     fs.writeFileSync(
       path.join(root, file),
-      JSON.stringify({ schemaVersion: 1, evidenceRevision, reviews }),
+      JSON.stringify({ schemaVersion: 2, evidenceRevision, reviews }),
     );
   const decision = { ...human, evidence: [citation] };
   put([decision]);
@@ -404,6 +413,8 @@ test('Judge attribution requires a saved input object bound to this attempt', ()
   const decision = {
     ...human,
     category: 'judge_input_or_prompt_error',
+    responsibleModule: 'judge_input',
+    action: 'revise_judge_prompt',
     evidence: [{ artifact: judge, sha256: source.sha256, pointer: '/0' }],
   };
   const file = 'adjudications.json';
@@ -411,7 +422,7 @@ test('Judge attribution requires a saved input object bound to this attempt', ()
     fs.writeFileSync(
       path.join(root, file),
       JSON.stringify({
-        schemaVersion: 1,
+        schemaVersion: 2,
         evidenceRevision: 'revision',
         reviews: [decision],
       }),
@@ -442,11 +453,17 @@ test('an unfilled human template is not treated as a confirmation', () => {
     reviewer: '',
     rationale: '',
     evidence: [],
+    responsibleModule: 'unresolved',
+    action: 'needs_investigation',
+    repairVersion: null,
+    associatedCommit: null,
+    status: 'unresolved',
+    sameSampleRegrade: null,
   };
   fs.writeFileSync(
     path.join(root, file),
     JSON.stringify({
-      schemaVersion: 1,
+      schemaVersion: 2,
       evidenceRevision: 'revision',
       reviews: [row],
     }),
@@ -457,7 +474,7 @@ test('an unfilled human template is not treated as a confirmation', () => {
   fs.writeFileSync(
     path.join(root, file),
     JSON.stringify({
-      schemaVersion: 1,
+      schemaVersion: 2,
       evidenceRevision: 'revision',
       reviews: [{ ...row, reviewer: 'someone' }],
     }),
@@ -480,6 +497,8 @@ test('a Rubric finding must cite the rubric of this case rather than a different
   const decision = {
     ...human,
     category: 'rubric_error',
+    responsibleModule: 'rubric',
+    action: 'revise_domain_rubric',
     evidence: [
       {
         artifact: 'cases.used.json',
@@ -492,7 +511,7 @@ test('a Rubric finding must cite the rubric of this case rather than a different
     fs.writeFileSync(
       path.join(root, 'labels.json'),
       JSON.stringify({
-        schemaVersion: 1,
+        schemaVersion: 2,
         evidenceRevision: 'revision',
         reviews: [decision],
       }),
@@ -512,4 +531,20 @@ test('a Rubric finding must cite the rubric of this case rather than a different
   expect(() =>
     readAdjudications(root, 'labels.json', 'revision', [subject]),
   ).toThrow('rubric_evidence_required');
+});
+
+test('regrading the original answer cannot close an Agent behavior repair', () => {
+  expect(() =>
+    applyAdjudication(diagnoseAttribution(healthy), ['facts'], {
+      ...human,
+      status: 'resolved',
+      repairVersion: 'fix-v1',
+      associatedCommit: 'a'.repeat(40),
+      sameSampleRegrade: {
+        artifact: 'business.regraded.test.json',
+        sha256: 'b'.repeat(64),
+        pointer: '/rows/0',
+      },
+    }),
+  ).toThrow('failure_review_behavior_repair_requires_fresh_execution');
 });

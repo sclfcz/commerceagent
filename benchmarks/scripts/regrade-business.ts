@@ -3,11 +3,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
-import {
-  assertBusinessCase,
-  loadBusinessCases,
-  countHoldoutRuns,
-} from '../lib/cases.js';
+import { assertBusinessCase, loadBusinessCases } from '../lib/cases.js';
 import {
   calculateCost,
   loadPrices,
@@ -20,6 +16,10 @@ import {
 } from '../lib/public-report.js';
 import { hash } from '../lib/contracts.js';
 import { summarizeRegradeTransitions } from '../lib/failure-attribution.js';
+import {
+  loadReferenceAnswers,
+  selfTestReferences,
+} from '../lib/reference-answers.js';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const benchmarkDirectory = path.join(repository, 'benchmarks');
@@ -31,6 +31,10 @@ const summaryFile = path.join(directory, 'summary.json');
 const summary = JSON.parse(fs.readFileSync(summaryFile, 'utf8'));
 if (summary.split !== 'dev') throw new Error('regrade_dev_only');
 const cases = loadBusinessCases('dev');
+const referenceAndMutationSelfTest = await selfTestReferences(cases);
+const referenceByCaseId = new Map(
+  loadReferenceAnswers('dev').map((reference) => [reference.caseId, reference]),
+);
 const used = JSON.parse(
   fs.readFileSync(path.join(directory, 'cases.used.json'), 'utf8'),
 );
@@ -55,13 +59,22 @@ const codeFiles = [
   '../lib/contracts.ts',
   '../lib/interruption-evidence.ts',
   '../lib/failure-attribution.ts',
+  '../lib/reference-answers.ts',
+  '../lib/routing-assessment.ts',
+  '../lib/layered-rubrics.ts',
   './regrade-business.ts',
 ];
-const codeHash = hash(
-  codeFiles.map((file) =>
+const codeHash = hash({
+  code: codeFiles.map((file) =>
     fs.readFileSync(new URL(file, import.meta.url), 'utf8'),
   ),
-);
+  currentCaseContracts: hash(cases),
+  referenceAnswers: hash([...referenceByCaseId.values()]),
+  domainRubrics: ['customer-policy', 'product-compare', 'ad-review'].map(
+    (category) =>
+      sha(path.join(benchmarkDirectory, 'rubrics/v1', `${category}.yaml`)),
+  ),
+});
 const rows: Array<Record<string, any>> = [];
 const resultByIndex = new Map<number, ReturnType<typeof assertBusinessCase>>();
 
@@ -84,6 +97,8 @@ for (const row of summary.results as Array<Record<string, any>>) {
     .map((line) => JSON.parse(line));
   const fixture = JSON.parse(fs.readFileSync(fixtureFile, 'utf8'));
   const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  const reference = referenceByCaseId.get(test.id);
+  if (!reference) throw new Error('regrade_reference_missing');
   const result = assertBusinessCase(
     trace.output,
     test,
@@ -98,6 +113,13 @@ for (const row of summary.results as Array<Record<string, any>>) {
     candidate: row.candidate,
     repetition: row.repetition,
     executionIndex: row.executionIndex,
+    measurementValid: row.measurementValid === true,
+    caseContractStatus:
+      hash(test) === hash(used.find((saved: any) => saved.id === test.id))
+        ? 'current'
+        : 'archived',
+    currentCaseHash: hash(test),
+    referenceAnswerHash: hash(reference),
     contractChanged:
       hash(test) !== hash(used.find((saved: any) => saved.id === test.id)),
     oldBusinessPass: row.businessPass,
@@ -179,20 +201,25 @@ const publicSummary = renderPublicSummary({
   metrics,
   costs: costByCandidate,
   split: summary.split,
-  holdoutCumulativeRuns: countHoldoutRuns(
-    path.join(benchmarkDirectory, 'results/holdout-runs.jsonl'),
-  ),
+  holdoutCumulativeRuns: summary.cumulativeHoldoutRuns ?? null,
   privateCandidates: candidates,
 });
 const leakageCheck = validatePublicSummary(publicSummary.markdown, candidates);
 if (!leakageCheck.valid) throw new Error('regraded_public_summary_leak');
 
 const report = {
-  schemaVersion: 3,
+  schemaVersion: 4,
   runId: path.basename(directory),
   scope:
     'offline assertion correction using preserved traces, ledgers and fixture snapshots; no new model calls; not a fresh run',
   modelCalls: 0,
+  referenceAndMutationSelfTest: {
+    ...referenceAndMutationSelfTest,
+    passed: true,
+    realModelCalls: 0,
+    holdoutCasesRead: false,
+    holdoutRunsStarted: 0,
+  },
   originalSummaryHash: sha(summaryFile),
   assertionCodeHash: codeHash,
   pricingHash: sha(path.join(benchmarkDirectory, 'pricing.yaml')),

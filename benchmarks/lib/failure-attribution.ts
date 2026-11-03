@@ -139,6 +139,26 @@ export interface EvidenceCitation {
   sha256: string;
   pointer: string;
 }
+
+export const RESPONSIBLE_MODULES = [
+  'measurement',
+  'fixture',
+  'case_assertion',
+  'judge_input',
+  'rubric',
+  'agent_profile',
+  'routing',
+  'unresolved',
+] as const;
+export type ResponsibleModule = (typeof RESPONSIBLE_MODULES)[number];
+export type RepairStatus = 'unresolved' | 'open' | 'resolved' | 'reopened';
+
+export interface SameSampleRegradeEvidence {
+  artifact: string;
+  sha256: string;
+  pointer: string;
+}
+
 export interface HumanAdjudication {
   executionIndex: number;
   candidate: string;
@@ -147,6 +167,13 @@ export interface HumanAdjudication {
   reviewer: string;
   rationale: string;
   evidence: EvidenceCitation[];
+  responsibleModule: ResponsibleModule;
+  action: string;
+  repairVersion: string | null;
+  associatedCommit: string | null;
+  status: RepairStatus;
+  sameSampleRegrade: SameSampleRegradeEvidence | null;
+  sameSampleRegradeVerified?: boolean;
 }
 
 export function applyAdjudication(
@@ -154,7 +181,20 @@ export function applyAdjudication(
   failedChecks: string[],
   adjudication: HumanAdjudication | undefined,
 ) {
-  if (!adjudication) return { ...diagnosis, adjudication: null };
+  if (!adjudication)
+    return {
+      ...diagnosis,
+      adjudication: null,
+      repairWorkflow: {
+        responsibleModule: 'unresolved' as const,
+        action: 'needs_investigation',
+        repairVersion: null,
+        associatedCommit: null,
+        reviewer: null,
+        status: 'unresolved' as const,
+        sameSampleRegrade: null,
+      },
+    };
   if (
     !FAILURE_CATEGORIES.includes(adjudication.category) ||
     typeof adjudication.reviewer !== 'string' ||
@@ -162,9 +202,53 @@ export function applyAdjudication(
     typeof adjudication.rationale !== 'string' ||
     !adjudication.rationale.trim() ||
     !Array.isArray(adjudication.evidence) ||
-    !adjudication.evidence.length
+    !adjudication.evidence.length ||
+    !RESPONSIBLE_MODULES.includes(adjudication.responsibleModule) ||
+    typeof adjudication.action !== 'string' ||
+    !adjudication.action.trim() ||
+    !['unresolved', 'open', 'resolved', 'reopened'].includes(
+      adjudication.status,
+    )
   )
     throw new Error('failure_review_adjudication_invalid');
+  if (
+    (adjudication.category === 'unresolved') !==
+    (adjudication.responsibleModule === 'unresolved')
+  )
+    throw new Error('failure_review_responsible_module_category_mismatch');
+  const expectedModule: Partial<Record<FailureCategory, ResponsibleModule[]>> =
+    {
+      measurement_error: ['measurement'],
+      data_or_fixture_error: ['fixture'],
+      case_or_assertion_error: ['case_assertion'],
+      judge_input_or_prompt_error: ['judge_input'],
+      rubric_error: ['rubric'],
+      agent_error: ['agent_profile', 'routing'],
+      unresolved: ['unresolved'],
+    };
+  if (
+    !expectedModule[adjudication.category]?.includes(
+      adjudication.responsibleModule,
+    )
+  )
+    throw new Error('failure_review_responsible_module_category_mismatch');
+  if (
+    adjudication.status === 'resolved' &&
+    adjudication.responsibleModule !== 'case_assertion'
+  )
+    throw new Error('failure_review_behavior_repair_requires_fresh_execution');
+  if (
+    adjudication.status === 'resolved' &&
+    (!adjudication.repairVersion?.trim() ||
+      !/^[a-f0-9]{40,64}$/i.test(adjudication.associatedCommit ?? '') ||
+      !adjudication.sameSampleRegrade)
+  )
+    throw new Error('failure_review_resolution_evidence_required');
+  if (
+    adjudication.category === 'unresolved' &&
+    adjudication.status !== 'unresolved'
+  )
+    throw new Error('failure_review_unresolved_status_invalid');
   if (
     adjudication.category === 'agent_error' &&
     (!diagnosis.agentAttributionAllowed || failedChecks.length === 0)
@@ -178,12 +262,30 @@ export function applyAdjudication(
         ? ('human_reviewed_unresolved' as const)
         : ('human_confirmed' as const),
     adjudication,
+    repairWorkflow: {
+      responsibleModule: adjudication.responsibleModule,
+      action: adjudication.action,
+      repairVersion: adjudication.repairVersion,
+      associatedCommit: adjudication.associatedCommit,
+      reviewer: adjudication.reviewer,
+      status: adjudication.status,
+      sameSampleRegrade: adjudication.sameSampleRegrade,
+      sameSampleRegradeVerified:
+        adjudication.sameSampleRegradeVerified === true,
+    },
   };
 }
 
 export function summarizeAttributions(
   rows: Array<{
-    attribution: { category: FailureCategory; status: string };
+    attribution: {
+      category: FailureCategory;
+      status: string;
+      repairWorkflow?: {
+        status: string;
+        sameSampleRegradeVerified?: boolean;
+      };
+    };
     diagnostics: ReturnType<typeof diagnoseChecks>;
   }>,
 ) {
@@ -207,6 +309,17 @@ export function summarizeAttributions(
     ).length,
     evidenceBlockedAttempts: rows.filter(
       (row) => row.attribution.status === 'evidence_blocked',
+    ).length,
+    repairStatuses: Object.fromEntries(
+      ['unresolved', 'open', 'resolved', 'reopened'].map((status) => [
+        status,
+        rows.filter((row) => row.attribution.repairWorkflow?.status === status)
+          .length,
+      ]),
+    ),
+    sameSampleRegradesVerified: rows.filter(
+      (row) =>
+        row.attribution.repairWorkflow?.sameSampleRegradeVerified === true,
     ).length,
     firstObservedFailureLayers: Object.fromEntries(
       DIAGNOSTIC_LAYER_ORDER.map((layer) => [

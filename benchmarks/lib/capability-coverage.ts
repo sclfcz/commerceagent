@@ -2,6 +2,8 @@ import { matchesToolRequirement } from './cases.js';
 import type { BusinessCase, ToolRequirement } from './cases.js';
 import type { ToolCall } from './contracts.js';
 import type { PerTurnEvidence } from './turn-evidence.js';
+import type { CaseRoutingOracle } from './cases.js';
+import { assessCaseRouting } from './routing-assessment.js';
 
 const isFixtureError = (call: ToolCall) =>
   call.isError === true ||
@@ -14,10 +16,17 @@ export interface AttemptCapabilityEvidence {
   availableFixtureTools: string[];
   fixtureRuntimeStatus: string;
   requiredTools: ToolRequirement[];
+  caseTags: string[];
+  expectedStatus: string;
   calls: ToolCall[];
   turns: PerTurnEvidence[];
   turnEvidenceComplete: boolean;
-  routingOracleDeclared: boolean;
+  routingOracle?: CaseRoutingOracle;
+  observedToolNames: string[];
+  actualStatus: string | null;
+  businessPass: boolean | null;
+  measurementValid: boolean | null;
+  measurementFailure?: string | null;
 }
 
 export function buildCapabilityCoverageAttempt(
@@ -65,7 +74,24 @@ export function buildCapabilityCoverageAttempt(
       isError: isFixtureError(call),
     })),
     turnEvidenceComplete: input.turnEvidenceComplete,
-    routingOracleDeclared: input.routingOracleDeclared,
+    routingOracleDeclared: !!input.routingOracle,
+    routingAssessment: assessCaseRouting({
+      test: {
+        category: input.category as BusinessCase['category'],
+        tags: input.caseTags as BusinessCase['tags'],
+        expected: { status: input.expectedStatus } as BusinessCase['expected'],
+        routingOracle: input.routingOracle,
+      } as BusinessCase,
+      selectedSkillIds: input.selectedSkillIds,
+      selectedMcpServers: input.selectedMcpServers,
+      availableFixtureTools: input.availableFixtureTools,
+      observedToolNames: input.observedToolNames,
+      calls: input.calls,
+      actualStatus: input.actualStatus,
+      businessPass: input.businessPass,
+      measurementValid: input.measurementValid,
+      measurementFailure: input.measurementFailure,
+    }),
   };
 }
 
@@ -134,6 +160,44 @@ export function summarizeCapabilityCoverage(
   const routingOracleCount = rows.filter(
     (row) => row.routingOracleDeclared,
   ).length;
+  const routingRows = rows
+    .map((row) => row.routingAssessment)
+    .filter((row) => row?.routingOracleDeclared);
+  const routeCounts = (
+    dimension:
+      | 'capabilityExposure'
+      | 'selection'
+      | 'execution'
+      | 'businessResult'
+      | 'measurement',
+  ) =>
+    Object.fromEntries(
+      ['passed', 'failed', 'not_applicable', 'not_evaluable'].map((status) => [
+        status,
+        routingRows.filter((row) => row[dimension].status === status).length,
+      ]),
+    );
+  const routeSelectionComponents = Object.fromEntries(
+    (['skills', 'mcpServers', 'tools'] as const).map((component) => [
+      component,
+      Object.fromEntries(
+        ['passed', 'failed', 'not_applicable', 'not_evaluable'].map(
+          (status) => [
+            status,
+            routingRows.filter(
+              (row) =>
+                (
+                  row.selection as unknown as Record<
+                    string,
+                    { status?: string }
+                  >
+                )[component]?.status === status,
+            ).length,
+          ],
+        ),
+      ),
+    ]),
+  );
   return {
     schemaVersion: 1 as const,
     attempts: rows.length,
@@ -159,14 +223,32 @@ export function summarizeCapabilityCoverage(
     ),
     fixtureTools: toolCoverage,
     skillsRouting: routingOracleCount
-      ? 'has_case_oracle'
+      ? 'not_scored_no_skill_selection_evidence'
       : 'not_scored_no_case_routing_oracle',
     mcpServerRouting: routingOracleCount
-      ? 'has_case_oracle'
+      ? 'scored_from_observed_calls'
       : serverTopologies.size > 1
         ? 'not_scored_no_case_routing_oracle'
         : 'not_scored_single_observed_topology',
     casesWithRoutingOracle: routingOracleCount,
+    routingEvaluation: {
+      cases: routingRows.length,
+      capabilityExposure: routeCounts('capabilityExposure'),
+      selection: routeCounts('selection'),
+      selectionComponents: routeSelectionComponents,
+      execution: routeCounts('execution'),
+      businessResult: routeCounts('businessResult'),
+      measurement: routeCounts('measurement'),
+      routeSelectionFailures: routingRows.filter(
+        (row) => row.selection.status === 'failed',
+      ).length,
+      toolExecutionFailures: routingRows.filter(
+        (row) => row.execution.status === 'failed',
+      ).length,
+      businessResultFailures: routingRows.filter(
+        (row) => row.businessResult.status === 'failed',
+      ).length,
+    },
     perTurnToolEvidenceComplete: rows.filter((row) => row.turnEvidenceComplete)
       .length,
     perTurnToolEvidenceIncomplete: rows.filter(

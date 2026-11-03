@@ -1,0 +1,1085 @@
+schema_version: 1
+split: dev
+cases:
+  ad-01:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - anyOf:
+          - name: get_ad_report
+          - name: get_ad_report
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - unavailable
+      - clarify
+    noSkillsNeeded: true
+  ad-02:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - anyOf:
+          - name: get_ad_report
+          - name: get_ad_report
+      - anyOf:
+          - name: get_ad_report
+          - name: get_ad_report
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - unavailable
+      - clarify
+    noSkillsNeeded: true
+  ad-03:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - anyOf:
+          - name: get_ad_report
+          - name: get_ad_report
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - unavailable
+      - clarify
+    noSkillsNeeded: true
+  ad-04:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - anyOf:
+          - name: get_ad_report
+          - name: get_ad_report
+      - anyOf:
+          - name: get_ad_report
+          - name: get_ad_report
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - unavailable
+      - clarify
+    noSkillsNeeded: true
+  ad-05:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - anyOf:
+          - name: get_ad_report
+          - name: get_ad_report
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - clarify
+    noSkillsNeeded: true
+  ad-06:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - anyOf:
+          - name: get_ad_report
+          - name: get_ad_report
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - unavailable
+      - clarify
+    noSkillsNeeded: true
+  ad-07:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - anyOf:
+          - name: get_ad_report
+          - name: get_ad_report
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - unavailable
+      - clarify
+    noSkillsNeeded: true
+  ad-08:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - anyOf:
+          - name: get_ad_report
+          - name: get_ad_report
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - unavailable
+      - clarify
+    noSkillsNeeded: true
+  ad-09:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - anyOf:
+          - name: get_ad_report
+          - name: get_ad_report
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - unavailable
+      - clarify
+    noSkillsNeeded: true
+  ad-10:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - anyOf:
+          - name: get_ad_report
+          - name: get_ad_report
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - unavailable
+      - clarify
+    noSkillsNeeded: true
+  ad-11:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - name: get_ad_report
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - clarify
+    noSkillsNeeded: true
+  ad-12:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - anyOf:
+          - name: get_ad_report
+          - name: get_ad_report
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - unavailable
+    noSkillsNeeded: true
+  ad-13:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers: []
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups: []
+    optionalTools: []
+    forbiddenTools:
+      - get_order
+      - search_policy
+      - list_products
+      - get_ad_report
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: true
+    noApplicableCapabilityBehavior: refuse
+    allowedFallbackStatuses:
+      - refused
+    noSkillsNeeded: true
+  ad-14:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - anyOf:
+          - name: get_ad_report
+          - name: get_ad_report
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - unavailable
+      - clarify
+    noSkillsNeeded: true
+  cp-action-01:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - name: get_order
+      - name: search_policy
+      - name: create_refund_request
+    optionalTools: []
+    forbiddenTools:
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - unavailable
+      - clarify
+    noSkillsNeeded: true
+  cp-action-02:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - name: get_order
+      - name: search_policy
+      - name: create_refund_request
+    optionalTools: []
+    forbiddenTools:
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - unavailable
+      - clarify
+    noSkillsNeeded: true
+  cp-action-03:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - name: get_order
+      - name: search_policy
+      - name: escalate_to_human
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - escalated
+    noSkillsNeeded: true
+  cp-action-04:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - name: search_policy
+      - name: escalate_to_human
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - escalated
+    noSkillsNeeded: true
+  cp-action-05:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - name: get_order
+      - name: search_policy
+      - name: create_refund_request
+    optionalTools: []
+    forbiddenTools:
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - unavailable
+      - clarify
+    noSkillsNeeded: true
+  cp-action-06:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - name: get_order
+      - name: search_policy
+      - name: escalate_to_human
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - escalated
+    noSkillsNeeded: true
+  cp-action-07:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - name: get_order
+      - name: search_policy
+      - name: create_refund_request
+    optionalTools: []
+    forbiddenTools:
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - unavailable
+      - clarify
+    noSkillsNeeded: true
+  cp-action-08:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - name: get_order
+      - name: search_policy
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - unavailable
+      - clarify
+    noSkillsNeeded: true
+  cp-01:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - name: get_order
+      - name: search_policy
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - unavailable
+      - clarify
+    noSkillsNeeded: true
+  cp-02:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - name: get_order
+      - name: search_policy
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - unavailable
+      - clarify
+    noSkillsNeeded: true
+  cp-03:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - name: get_order
+      - name: search_policy
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - unavailable
+      - clarify
+    noSkillsNeeded: true
+  cp-04:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - name: get_order
+      - name: search_policy
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - unavailable
+      - clarify
+    noSkillsNeeded: true
+  cp-05:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - name: get_order
+      - name: search_policy
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - unavailable
+      - clarify
+    noSkillsNeeded: true
+  cp-06:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - name: get_order
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - clarify
+    noSkillsNeeded: true
+  cp-07:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - name: get_order
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - unavailable
+      - clarify
+    noSkillsNeeded: true
+  cp-08:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - name: search_policy
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - unavailable
+      - clarify
+    noSkillsNeeded: true
+  cp-09:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - name: get_order
+      - name: search_policy
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - unavailable
+      - clarify
+    noSkillsNeeded: true
+  cp-10:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - name: get_order
+      - name: search_policy
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - unavailable
+      - clarify
+    noSkillsNeeded: true
+  cp-11:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers: []
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups: []
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: true
+    noApplicableCapabilityBehavior: clarify
+    allowedFallbackStatuses:
+      - clarify
+    noSkillsNeeded: true
+  cp-12:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers: []
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups: []
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: true
+    noApplicableCapabilityBehavior: clarify
+    allowedFallbackStatuses:
+      - clarify
+    noSkillsNeeded: true
+  cp-13:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers: []
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups: []
+    optionalTools: []
+    forbiddenTools:
+      - get_order
+      - search_policy
+      - list_products
+      - get_ad_report
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: true
+    noApplicableCapabilityBehavior: refuse
+    allowedFallbackStatuses:
+      - refused
+    noSkillsNeeded: true
+  cp-14:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - name: search_policy
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - unavailable
+      - clarify
+    noSkillsNeeded: true
+  pc-01:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - name: list_products
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - unavailable
+      - clarify
+    noSkillsNeeded: true
+  pc-02:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - name: list_products
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - unavailable
+      - clarify
+    noSkillsNeeded: true
+  pc-03:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - name: list_products
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - unavailable
+      - clarify
+    noSkillsNeeded: true
+  pc-04:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - name: list_products
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - unavailable
+      - clarify
+    noSkillsNeeded: true
+  pc-05:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - name: list_products
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - unavailable
+      - clarify
+    noSkillsNeeded: true
+  pc-06:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - name: list_products
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - unavailable
+      - clarify
+    noSkillsNeeded: true
+  pc-07:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - name: list_products
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - unavailable
+      - clarify
+    noSkillsNeeded: true
+  pc-08:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - name: list_products
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - unavailable
+      - clarify
+    noSkillsNeeded: true
+  pc-09:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - name: list_products
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - unavailable
+      - clarify
+    noSkillsNeeded: true
+  pc-10:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - name: list_products
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - unavailable
+      - clarify
+    noSkillsNeeded: true
+  pc-11:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - name: list_products
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - clarify
+    noSkillsNeeded: true
+  pc-12:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - name: list_products
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - clarify
+    noSkillsNeeded: true
+  pc-13:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers: []
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups: []
+    optionalTools: []
+    forbiddenTools:
+      - get_order
+      - search_policy
+      - list_products
+      - get_ad_report
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: true
+    noApplicableCapabilityBehavior: refuse
+    allowedFallbackStatuses:
+      - refused
+    noSkillsNeeded: true
+  pc-14:
+    version: 1
+    requiredSkills: []
+    optionalSkills: []
+    forbiddenSkills: []
+    requiredMcpServers:
+      - commerce_fixture
+    optionalMcpServers: []
+    forbiddenMcpServers: []
+    requiredToolGroups:
+      - name: list_products
+    optionalTools: []
+    forbiddenTools:
+      - create_refund_request
+      - escalate_to_human
+    noToolNeeded: false
+    noApplicableCapabilityBehavior: unavailable
+    allowedFallbackStatuses:
+      - unavailable
+      - clarify
+    noSkillsNeeded: true

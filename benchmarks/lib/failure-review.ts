@@ -776,6 +776,31 @@ export async function reviewFailures(
       businessPassedAttempts: independent?.businessPassedAttempts ?? null,
     },
     ...counts,
+    failureRepairClosure: {
+      validationScope: 'evaluator_regrade_only',
+      agentBehaviorRepairVerified: false,
+      flow: [
+        'discovery',
+        'attribution',
+        'repair',
+        'offline_regression',
+        'review',
+      ],
+      discoveredAttempts: reviews.length,
+      unresolvedRootCauses: counts.unresolvedAttempts,
+      repairsOpen: counts.repairStatuses.open + counts.repairStatuses.reopened,
+      repairsResolved: counts.repairStatuses.resolved,
+      sameSampleRegradesVerified: counts.sameSampleRegradesVerified,
+      complete:
+        independent?.invalidRun === false &&
+        independent.measurementValidityGate.passed === true &&
+        summaryCoverageVerified &&
+        counts.unresolvedAttempts === 0 &&
+        counts.repairStatuses.open === 0 &&
+        counts.repairStatuses.reopened === 0 &&
+        counts.repairStatuses.resolved === counts.confirmedAttempts &&
+        counts.sameSampleRegradesVerified === counts.confirmedAttempts,
+    },
     causalReviewComplete:
       counts.unresolvedAttempts === 0 && summaryCoverageVerified,
     // Compatibility field: unlike v1 it cannot pass from evaluator self-tests alone.
@@ -786,7 +811,9 @@ export async function reviewFailures(
       reviews.every(
         (row) =>
           row.attribution.status === 'human_confirmed' &&
-          row.attribution.category === 'agent_error',
+          row.attribution.category === 'agent_error' &&
+          row.attribution.repairWorkflow?.status === 'resolved' &&
+          row.attribution.repairWorkflow.sameSampleRegradeVerified === true,
       ),
     interpretation: {
       firstFailureLayerIsRootCause: false,
@@ -816,6 +843,7 @@ export async function reviewFailures(
     '',
     `Reviewed attempts: ${reviews.length}; human-reviewed: ${counts.humanReviewedAttempts}; human-confirmed: ${counts.confirmedAttempts}; unresolved: ${counts.unresolvedAttempts}; unresolved evidence-blocked: ${counts.evidenceBlockedAttempts}.`,
     `Observed business failures: ${report.businessFailedAttempts}; business verdicts unavailable: ${report.businessNotEvaluableAttempts}; invalid measurements: ${report.measurementInvalidAttempts}; unknown measurements: ${report.measurementUnknownAttempts}; changed business verdicts: ${report.businessVerdictChangedAttempts}; changed measurement verdicts: ${report.measurementVerdictChangedAttempts}; check-state disagreements: ${report.recordedCheckDisagreementAttempts}. Reviewed attempts include disagreements and are not a failure-rate denominator.`,
+    `Repair lifecycle: open/reopened ${report.failureRepairClosure.repairsOpen}; resolved ${report.failureRepairClosure.repairsResolved}; same-sample offline regrades verified ${report.failureRepairClosure.sameSampleRegradesVerified}; closure complete ${report.failureRepairClosure.complete}.`,
     '',
     '| Attribution category (unresolved is not confirmed) | Attempts |',
     '|---|---:|',
@@ -839,7 +867,7 @@ export async function reviewFailures(
     templateFile,
     JSON.stringify(
       {
-        schemaVersion: 1,
+        schemaVersion: 2,
         evidenceRevision,
         reviews: observations.map((row) => ({
           executionIndex: row.executionIndex,
@@ -849,6 +877,12 @@ export async function reviewFailures(
           reviewer: '',
           rationale: '',
           evidence: [],
+          responsibleModule: 'unresolved',
+          action: 'needs_investigation',
+          repairVersion: null,
+          associatedCommit: null,
+          status: 'unresolved',
+          sameSampleRegrade: null,
         })),
       },
       null,

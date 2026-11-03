@@ -277,9 +277,7 @@ export async function main() {
     ),
   });
   const cumulativeHoldoutRuns =
-    split === 'holdout'
-      ? recordHoldoutRun(holdoutLedger, runId, true)
-      : countHoldoutRuns(holdoutLedger);
+    split === 'holdout' ? recordHoldoutRun(holdoutLedger, runId, true) : null;
   privateJson(path.join(runDirectory, 'run-metadata.json'), {
     split,
     finalRun: process.argv.includes('--final-run'),

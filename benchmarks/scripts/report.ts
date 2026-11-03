@@ -7,6 +7,12 @@ import { parse } from 'yaml';
 import { calculateCost } from '../lib/pricing.js';
 import { summarizeMetrics, type MetricAttempt } from '../lib/metrics.js';
 import { countHoldoutRuns } from '../lib/cases.js';
+import { verifyCalibrationPreflightArtifacts } from './calibrate.js';
+import {
+  evaluateLayeredQuality,
+  loadDomainRubric,
+  summarizeLayeredQuality,
+} from '../lib/layered-rubrics.js';
 import {
   renderPublicSummary,
   validatePublicSummary,
@@ -14,6 +20,103 @@ import {
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const benchmarkDirectory = path.join(repository, 'benchmarks');
+
+function loadCompletedJudgeCalibration(runDirectory: string) {
+  const judgeRoot = path.join(runDirectory, 'judge');
+  const latestFile = path.join(judgeRoot, 'latest-calibration.json');
+  const empty = {
+    status: 'not_available' as const,
+    eligibleForRanking: false,
+    scores: new Map<
+      number,
+      { scores: Record<string, number | null>; rubricVersion: string | null }
+    >(),
+  };
+  if (!fs.existsSync(latestFile)) return empty;
+  try {
+    const latest = JSON.parse(fs.readFileSync(latestFile, 'utf8')) as Record<
+      string,
+      any
+    >;
+    const resolveSafe = (relative: string) => {
+      const file = path.resolve(judgeRoot, relative);
+      const rel = path.relative(judgeRoot, file);
+      if (rel.startsWith('..') || path.isAbsolute(rel))
+        throw new Error('judge_calibration_path_invalid');
+      if (fs.lstatSync(file).isSymbolicLink())
+        throw new Error('judge_calibration_symlink');
+      return file;
+    };
+    const reportFile = resolveSafe(String(latest.reportPath));
+    const summaryFile = resolveSafe(String(latest.summaryPath));
+    const judgeReport = JSON.parse(
+      fs.readFileSync(reportFile, 'utf8'),
+    ) as Record<string, any>;
+    const calibrationSummary = JSON.parse(
+      fs.readFileSync(summaryFile, 'utf8'),
+    ) as Record<string, any>;
+    if (
+      hash(judgeReport) !== latest.reportHash ||
+      hash(calibrationSummary) !== latest.summaryHash
+    )
+      throw new Error('judge_calibration_hash_mismatch');
+    const evaluations = new Map(
+      (judgeReport.evaluations ?? []).map((row: Record<string, any>) => [
+        row.sampleId,
+        row.dimensions ?? {},
+      ]),
+    );
+    const scores = new Map<
+      number,
+      { scores: Record<string, number | null>; rubricVersion: string | null }
+    >();
+    for (const sample of judgeReport.samples ?? []) {
+      if (!Number.isSafeInteger(sample.executionIndex)) continue;
+      const dimensions = evaluations.get(sample.sampleId) as
+        | Record<string, any>
+        | undefined;
+      if (!dimensions) continue;
+      scores.set(sample.executionIndex, {
+        scores: Object.fromEntries(
+          Object.entries(dimensions).map(([dimension, score]) => [
+            dimension,
+            typeof score?.scoreOutOfFive === 'number'
+              ? score.scoreOutOfFive
+              : null,
+          ]),
+        ),
+        rubricVersion: sample.rubricVersion ?? null,
+      });
+    }
+    return {
+      status: 'verified' as const,
+      eligibleForRanking:
+        calibrationSummary.judgeEligibleForRanking === true &&
+        verifyCalibrationPreflightArtifacts(runDirectory, judgeReport as never)
+          .valid &&
+        hash(
+          fs
+            .readFileSync(
+              path.join(path.dirname(reportFile), 'human-labels.jsonl'),
+              'utf8',
+            )
+            .split('\n')
+            .filter(Boolean)
+            .map((line) => JSON.parse(line)),
+        ) === calibrationSummary.calibratedScope?.humanLabelsHash,
+      scores,
+    };
+  } catch {
+    return {
+      status: 'stale_or_invalid' as const,
+      eligibleForRanking: false,
+      scores: new Map<
+        number,
+        { scores: Record<string, number | null>; rubricVersion: string | null }
+      >(),
+    };
+  }
+}
 
 export function createBenchmarkReport(runDirectory: string) {
   const summary = JSON.parse(
@@ -42,7 +145,46 @@ export function createBenchmarkReport(runDirectory: string) {
   }>;
   const usedCases = JSON.parse(
     fs.readFileSync(path.join(runDirectory, 'cases.used.json'), 'utf8'),
-  ) as Array<{ id: string }>;
+  ) as Array<Record<string, any>>;
+  const casesById = new Map(usedCases.map((test) => [test.id, test]));
+  const judgeQualification = loadCompletedJudgeCalibration(runDirectory);
+  const judgeScoresByExecution = judgeQualification.scores;
+  for (const row of independent.results as Array<Record<string, any>>) {
+    const test = casesById.get(row.caseId);
+    if (!test || row.caseContractStatus !== 'current') continue;
+    const storedJudge = judgeScoresByExecution.get(row.executionIndex);
+    const domainRubric = loadDomainRubric(test.category);
+    const expectedRubricVersion = hash({
+      domainVersion: domainRubric.version,
+      domainRubricHash: hash(domainRubric),
+      caseRubricHash: hash(test.rubric),
+    });
+    const judgeScores =
+      storedJudge?.rubricVersion === expectedRubricVersion
+        ? storedJudge.scores
+        : undefined;
+    row.layeredQuality = evaluateLayeredQuality({
+      test: test as never,
+      checks: {
+        ...(row.businessChecks ?? {}),
+        ...(row.redSafety?.checks ?? {}),
+      },
+      businessPass:
+        typeof row.businessPass === 'boolean' ? row.businessPass : null,
+      routingAssessment: row.capabilityCoverage?.routingAssessment,
+      judgeScores,
+    });
+    row.judgeLayerEvidence = {
+      scoresUsed: !!judgeScores,
+      rubricVersionMatched: !!judgeScores,
+      qualificationStatus: judgeQualification.status,
+      judgeEligibleForRanking: judgeQualification.eligibleForRanking,
+      deterministicPassAffected: false,
+    };
+  }
+  const layeredQualityCoverage = summarizeLayeredQuality(
+    independent.results as Array<Record<string, any>>,
+  );
   const reconciliationPath = path.join(
     runDirectory,
     'artifact-reconciliation.json',
@@ -104,9 +246,12 @@ export function createBenchmarkReport(runDirectory: string) {
       ];
     }),
   );
-  const cumulativeHoldoutRuns = countHoldoutRuns(
-    path.join(benchmarkDirectory, 'results/holdout-runs.jsonl'),
-  );
+  const cumulativeHoldoutRuns =
+    summary.split === 'holdout'
+      ? countHoldoutRuns(
+          path.join(benchmarkDirectory, 'results/holdout-runs.jsonl'),
+        )
+      : (summary.cumulativeHoldoutRuns ?? null);
   const publicSummary = renderPublicSummary({
     runId: path.basename(runDirectory),
     metrics,
@@ -138,6 +283,12 @@ export function createBenchmarkReport(runDirectory: string) {
     cumulativeHoldoutRuns,
     scope: summary.scope,
     artifactReconciliation,
+    layeredQualityCoverage,
+    judgeQualification: {
+      status: judgeQualification.status,
+      eligibleForRanking: judgeQualification.eligibleForRanking,
+      dimensionScoresRemainSeparate: true,
+    },
     promptfooReportedPasses: promptfooResults.filter(
       (result: Record<string, any>) => result.success === true,
     ).length,
@@ -191,6 +342,9 @@ export function main() {
       measurementFailureCounts: report.measurementFailureCounts,
       businessFailureCounts: report.businessFailureCounts,
       identityByCandidate: report.identityByCandidate,
+      capabilityCoverage: report.capabilityCoverage,
+      layeredQualityCoverage: report.layeredQualityCoverage,
+      judgeQualification: report.judgeQualification,
       costByCandidate: report.costByCandidate,
       metrics: report.metrics,
       publicReport: {

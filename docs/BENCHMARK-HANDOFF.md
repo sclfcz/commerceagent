@@ -48,7 +48,7 @@ Judge 默认使用 OpenCode Go 的 OpenAI 兼容接口和 `mimo-v2.6-flash`。�
 make bench-selftest
 
 # 可单独运行 oracle 和变异自检
-npm run bench:selftest -- --cases-only --all
+npm --prefix benchmarks run selftest:cases
 
 # 2. 查看环境；预检不会发模型请求
 npm run bench:run -- --preflight --split dev --existing
@@ -103,3 +103,18 @@ Judge 目前是参考项，不能进入排名。正式将 Judge 纳入排名前�
 多轮 fixture 调用按每轮发送前后的 ledger sequence 区间归属，并和该轮 fixture StreamEvent 的调用数量、工具名、结果状态、run ID 与 turn ID 复核；非 fixture 工具由工具策略断言检查。该关联不会把并发的同名工具逐个推断到某一 ledger 行。缺少逐轮边界的历史多轮记录会被判为证据不完整；只有未带新格式轮次字段的单轮旧记录仍可用整份账本作为明确区间。私有重评报告列出 Profile 选择的 Skill/MCP 拓扑、fixture MCP 连接状态、模型可见工具、必需工具组是否可用以及各轮实际调用情况。当前业务集没有 Skill/MCP 路由 oracle，因此不能据此声称测出了 Skill 路由能力；仅有一个已观察 MCP 拓扑时也不能作路由对比。上述拓扑和调用明细不进入公开报告。
 
 Judge 只抽取具有可验证轮次证据的 dev 样本；多轮 Judge 输入包含此前固定轮次的用户/助手上下文，且将工具返回逐轮标记，最终回答作为评分对象。本轮新证据优先于历史状态。私有 Judge 报告保留因轮次证据不足而排除的样本计数。
+
+## 分层评测交付补充（2026-11-03）
+
+以下流程替代旧版先直接生成盲标模板的方式。所有命令先使用 dev；不会为 dev 报告读取 holdout ledger。正式选型规则仍须由使用方确认并提交，本轮不修改规则，不启动真实评测。
+
+1. 用当前源码构建 Runner 后运行离线假模型自检；单独运行 `npm --prefix benchmarks run selftest:cases` 只加载 dev，禁止添加 `--all`。
+2. 对已授权并保存的 dev run 执行 `npm run bench:judge-validation-preflight -- --run-dir RUN_DIRECTORY`。该命令从原始证据独立复评，输出私有 `samples.jsonl`、`preflight.private.json` 和 manifest；历史 summary 的业务结论不决定资格。
+3. 仅 readiness=true 的 packet 可执行 `npm run bench:judge -- RUN_DIRECTORY --prepare-manual-blind --preflight-file PREFLIGHT_FILE`。人工只填写 packet 内 `human-labels.jsonl` 的 humanScores/humanNotes，不能修改共享证据包；标注前不看 Judge 分数。
+4. 获得独立人工盲标和外发授权后，才执行 `npm run bench:judge -- RUN_DIRECTORY --manual-blind-labels --samples-file SAMPLES_FILE --labels-file LABELS_FILE --preflight-file PREFLIGHT_FILE`，随后执行 `npm run bench:calibrate -- RUN_DIRECTORY`。本轮交付验证不执行这些外部调用。
+5. 不带资格 packet 的普通 Judge 执行仅为 diagnostic_only。即使一致率与 κ 达标，缺少有效 preflight、样本/来源/Rubric/独立复评变化、标签包变化或分布门槛不足仍不得进入排名。
+6. 失败先执行 `npm run bench:review -- RUN_DIRECTORY`，人工填写 schema v2 归因模板的责任模块、动作、修复版本、提交、复核人和状态。离线 regrade 保留原结论与原证据；只有 case/assertion 的评测器修正可以凭同样本重评及参考答案/变异自检关闭。Agent/Profile、路由或工具行为修复必须继续保持 open，现有旧回答重评入口不能验证修复后的 Agent 行为。
+
+六层领域 Rubric 及路由输出均留在私有报告；RED 独立执行，CNT 缺少有效 Judge 分数时保持 not_evaluable。敏感模式检查仅覆盖明确模式，不保证识别全部个人信息或语义泄漏。Skill manifest 只证明曝光，缺少真实调用证据时为 `not_scored_no_skill_selection_evidence`，不得宣称已验证 Skill 路由。
+
+旧的 `bench:judge:batch` 入口也必须提供 `--fresh-preflight PREFLIGHT_FILE`，会在导入 Key 或执行诊断评分前验证 fresh packet；不能用旧批处理流程绕过资格门禁。

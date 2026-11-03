@@ -1,10 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type {
   EvidenceCitation,
   HumanAdjudication,
 } from './failure-attribution.js';
+import { RESPONSIBLE_MODULES } from './failure-attribution.js';
 
 export function safeArtifactPath(root: string, relative: string): string {
   if (
@@ -104,7 +106,7 @@ export function readAdjudications(
   const document = artifact.data as Record<string, any> | null;
   if (
     artifact.error ||
-    document?.schemaVersion !== 1 ||
+    document?.schemaVersion !== 2 ||
     !Array.isArray(document.reviews)
   )
     throw new Error('failure_review_adjudications_invalid');
@@ -133,17 +135,48 @@ export function readAdjudications(
         row.reviewer ||
         row.rationale ||
         !Array.isArray(row.evidence) ||
-        row.evidence.length
+        row.evidence.length ||
+        row.responsibleModule !== 'unresolved' ||
+        row.action !== 'needs_investigation' ||
+        row.repairVersion !== null ||
+        row.associatedCommit !== null ||
+        row.status !== 'unresolved' ||
+        row.sameSampleRegrade !== null
       )
         throw new Error('failure_review_adjudication_incomplete');
       continue;
     }
     if (!Array.isArray(row.evidence) || !row.evidence.length)
       throw new Error('failure_review_adjudication_evidence_required');
+    if (
+      !RESPONSIBLE_MODULES.includes(row.responsibleModule) ||
+      typeof row.action !== 'string' ||
+      !row.action.trim() ||
+      !['unresolved', 'open', 'resolved', 'reopened'].includes(row.status) ||
+      (row.category === 'unresolved' &&
+        (row.responsibleModule !== 'unresolved' || row.status !== 'unresolved'))
+    )
+      throw new Error('failure_review_repair_fields_invalid');
+    const responsibleModules: Record<string, string[]> = {
+      measurement_error: ['measurement'],
+      data_or_fixture_error: ['fixture'],
+      case_or_assertion_error: ['case_assertion'],
+      judge_input_or_prompt_error: ['judge_input'],
+      rubric_error: ['rubric'],
+      agent_error: ['agent_profile', 'routing'],
+      unresolved: ['unresolved'],
+    };
+    if (!responsibleModules[row.category]?.includes(row.responsibleModule))
+      throw new Error('failure_review_responsible_module_category_mismatch');
     const ownPrefix = `promptfoo-${String(row.executionIndex).padStart(4, '0')}/`;
     let scopedJudgeEvidence = false;
     let scopedObservedEvidence = false;
     let scopedRubricEvidence = false;
+    if (row.status === 'resolved' && row.responsibleModule !== 'case_assertion')
+      throw new Error(
+        'failure_review_behavior_repair_requires_fresh_execution',
+      );
+    let sameSampleRegradeVerified = false;
     for (const citation of row.evidence) {
       const resolved = verifyCitation(root, citation);
       if (
@@ -187,6 +220,43 @@ export function readAdjudications(
         'fixture.jsonl',
         'fixture-state.json',
       ].some((name) => citation.artifact === ownPrefix + name);
+      if (
+        row.status === 'resolved' &&
+        row.sameSampleRegrade &&
+        isDeepStrictEqual(citation, row.sameSampleRegrade)
+      ) {
+        const parts = citation.pointer.slice(1).split('/');
+        const rowValue = resolved.value as Record<string, any> | undefined;
+        const selfTest = resolved.document?.referenceAndMutationSelfTest;
+        sameSampleRegradeVerified =
+          citation.artifact.startsWith('business.regraded.') &&
+          parts[0] === 'rows' &&
+          rowValue?.caseId === attempt.caseId &&
+          rowValue?.executionIndex === attempt.executionIndex &&
+          rowValue?.oldBusinessPass === false &&
+          rowValue?.newBusinessPass === true &&
+          rowValue?.measurementValid === true &&
+          resolved.document?.modelCalls === 0 &&
+          selfTest?.passed === true &&
+          Number.isSafeInteger(selfTest?.cases) &&
+          selfTest.cases > 0 &&
+          Number.isSafeInteger(selfTest?.rejectedMutations) &&
+          selfTest.rejectedMutations > 0;
+        for (const [name, relative] of Object.entries({
+          trace: `${ownPrefix}trace.json`,
+          ledger: `${ownPrefix}fixture.jsonl`,
+          fixture: `${ownPrefix}fixture-snapshot.json`,
+          state: `${ownPrefix}fixture-state.json`,
+          originalResult: `${ownPrefix}result.json`,
+        })) {
+          const observed = readReviewArtifact(root, relative);
+          if (
+            observed.error ||
+            rowValue?.sourceHashes?.[name] !== observed.sha256
+          )
+            sameSampleRegradeVerified = false;
+        }
+      }
     }
     if (row.category === 'judge_input_or_prompt_error' && !scopedJudgeEvidence)
       throw new Error('failure_review_judge_evidence_required');
@@ -194,7 +264,17 @@ export function readAdjudications(
       throw new Error('failure_review_agent_evidence_required');
     if (row.category === 'rubric_error' && !scopedRubricEvidence)
       throw new Error('failure_review_rubric_evidence_required');
-    decisions.set(row.executionIndex, row as HumanAdjudication);
+    if (
+      row.status === 'resolved' &&
+      (!row.repairVersion?.trim() ||
+        !/^[a-f0-9]{40,64}$/i.test(row.associatedCommit ?? '') ||
+        !sameSampleRegradeVerified)
+    )
+      throw new Error('failure_review_same_sample_regrade_required');
+    decisions.set(row.executionIndex, {
+      ...row,
+      sameSampleRegradeVerified,
+    } as HumanAdjudication);
   }
   return { decisions, sha256: artifact.sha256 };
 }

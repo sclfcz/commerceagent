@@ -37,6 +37,7 @@ if (
           recordedCheckDisagreementAttempts:
             report.recordedCheckDisagreementAttempts,
           categories: report.categories,
+          failureRepairClosure: report.failureRepairClosure,
           unresolvedAttempts: report.unresolvedAttempts,
           causalReviewComplete: report.causalReviewComplete,
           stage4ReviewPassed: report.stage4ReviewPassed,

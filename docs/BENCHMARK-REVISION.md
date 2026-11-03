@@ -458,3 +458,11 @@ snake_case、camelCase 和省略输入字段测试全部失败。
 - 先期目录盘点曾解析本地 summary 以辨别 split，但没有打开 holdout 的 cases、traces、fixture ledger 或回复。正式 preflight 已改为先读 run metadata：holdout 只检查 split 字段后跳过，不解析其 summary 或 Judge artifacts。回归测试以无效 JSON 作为 holdout 报告内容，证明脚本不会打开该文件。
 - preflight 测试覆盖 30% synthetic cap、自然失败最低数、fresh case 去重、跨 dev 执行历史排除及 holdout 文件跳过；实际旧 run 检查结果保存在被 Git 忽略的 `benchmarks/results/<run-id>/judge/validation-preflight.*.private.json`。此结果不能用于 Judge 校准或模型排名；下一步需要至少 20 个新的、测量有效的 dev case 和至少一个自然内容失败，之后再盲标并评估 Judge。
 - 验证：preflight 初版的全量门槛为 364 个文件、3,263 项通过；最终缺口计数调整后，preflight 专项 6 项、benchmark 类型检查、格式、文档和 diff 检查通过。没有因用户“先不测试”的要求重跑全量构建/测试，也没有执行任何外部模型/Judge 调用。私有 preflight 报告只含运行编号、hash、case 计数和 readiness 计数，不含回答内容、候选身份或 endpoint。
+
+### 分层交付与门禁复核（2026-11-03）
+
+- 基于 `f7853ab` 的六提交基线，在独立 `codex/benchmark-layered-eval` 工作树继续；原工作树及个人 `.gitignore`、`CLAUDE.md` 修改保留，选型规则未改。本轮只做现有实现验证与缺陷修复。
+- 代码验证：共享完整多轮评审包、packet/source/独立结果/Rubric 内容 hash、正式资格与诊断评分分离、领域六层状态、dev 路由 oracle、同样本评测器修正闭环。自审修正了“加载 Skill 等于实际路由”和“旧回答重评等于 Agent 修复”的过度结论；无 Skill 调用证据不评分，Agent 行为修复保持 open。
+- 离线模型验证：使用当前源码构建的临时 Runner 和本地假 Anthropic Messages 服务；实际结果与范围记录在 `BENCHMARK-LAYERED-VALIDATION.md`。不读取真实 holdout 定义；全量测试中会读取定义的文件明确排除。
+- Judge 验证：仅合成/本地测试，无真实 Judge 调用、无新人工校准，不宣称 Judge 获得排名资格。
+- 线上验证：无线上调用或效果验证；Langfuse 仍是受控元数据草稿入口，不自动提升为空白正式用例。

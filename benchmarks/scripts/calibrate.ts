@@ -1,9 +1,20 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { calibrationScorePairs, JUDGE_DIMENSIONS } from '../lib/judge.js';
+import { isDeepStrictEqual } from 'node:util';
+import {
+  buildReviewEvidencePackage,
+  calibrationScorePairs,
+  JUDGE_DIMENSIONS,
+  type ReviewEvidencePackage,
+  type ReviewEvidenceSource,
+} from '../lib/judge.js';
 import { hash, privateJson } from '../lib/contracts.js';
 import { validatePublicSummary } from '../lib/public-report.js';
+import { reassessPromptfoo } from '../lib/reassess-promptfoo.js';
+import { verifyJudgeValidationPreflightBinding } from '../lib/judge-validation.js';
+import { collectPreviouslyUsedCaseIds } from '../lib/judge-validation-history.js';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const benchmarkDirectory = path.join(repository, 'benchmarks');
@@ -14,19 +25,16 @@ interface JudgeReport {
   executionId?: string;
   judgeProvenance?: Record<string, unknown>;
   sourceHash?: string;
-  samples: Array<{
-    sampleId: string;
-    category: string;
-    question: string;
-    expectedStatus: string;
-    expectedFacts: Record<string, unknown>;
-    requiredEvidence?: string[];
-    expectedEvidence?: string[];
-    allowedEvidence?: string[];
-    toolReturns?: Array<Record<string, unknown>>;
-    rubric: string[];
-    candidateOutput: string;
-  }>;
+  qualificationStatus?: string;
+  diagnosticOnly?: boolean;
+  validationPreflight?: Record<string, any>;
+  humanLabelBinding?: Record<string, any> | null;
+  samples: Array<
+    ReviewEvidenceSource & {
+      sampleId: string;
+      reviewEvidencePackage?: ReviewEvidencePackage;
+    }
+  >;
   evaluations: Array<{
     sampleId: string;
     dimensions: Record<
@@ -49,6 +57,162 @@ function jsonlRead(file: string) {
     .map((line) => JSON.parse(line));
 }
 
+function sha256File(file: string) {
+  return createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+}
+
+function resolveRunFile(runDirectory: string, relative: unknown) {
+  if (typeof relative !== 'string' || path.isAbsolute(relative)) return null;
+  const root = path.resolve(runDirectory);
+  const file = path.resolve(root, relative);
+  const rel = path.relative(root, file);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) return null;
+  let current = root;
+  for (const segment of rel.split(path.sep)) {
+    current = path.join(current, segment);
+    if (fs.existsSync(current) && fs.lstatSync(current).isSymbolicLink())
+      return null;
+  }
+  return file;
+}
+
+export function verifyCalibrationPreflightArtifacts(
+  runDirectory: string,
+  report: JudgeReport,
+) {
+  const runMetadataFile = path.join(runDirectory, 'run-metadata.json');
+  if (!fs.existsSync(runMetadataFile))
+    return { valid: false, reasons: ['preflight_run_metadata_missing'] };
+  const runMetadata = JSON.parse(fs.readFileSync(runMetadataFile, 'utf8'));
+  if (runMetadata.split !== 'dev')
+    return { valid: false, reasons: ['preflight_dev_run_required'] };
+  const qualification = report.validationPreflight;
+  const reasons: string[] = [];
+  if (
+    !qualification ||
+    qualification.verified !== true ||
+    qualification.ready !== true ||
+    report.qualificationStatus !== 'qualified_calibration_candidate' ||
+    report.diagnosticOnly !== false
+  )
+    return { valid: false, reasons: ['preflight_not_qualified'] };
+  const preflightFile = resolveRunFile(
+    runDirectory,
+    qualification.preflightFile,
+  );
+  const samplesFile = resolveRunFile(runDirectory, qualification.samplesFile);
+  const packetDirectory = resolveRunFile(
+    runDirectory,
+    qualification.packetDirectory,
+  );
+  const packetRoot =
+    path.resolve(runDirectory, 'judge/validation-packets') + path.sep;
+  if (
+    !preflightFile ||
+    !samplesFile ||
+    !packetDirectory ||
+    !preflightFile.startsWith(packetRoot) ||
+    !samplesFile.startsWith(packetRoot) ||
+    path.dirname(preflightFile) !== packetDirectory ||
+    path.dirname(samplesFile) !== packetDirectory
+  )
+    return { valid: false, reasons: ['preflight_artifact_path_invalid'] };
+  const manifestFile = path.join(packetDirectory, 'manifest.private.json');
+  for (const file of [preflightFile, samplesFile, manifestFile]) {
+    if (!fs.existsSync(file) || fs.lstatSync(file).isSymbolicLink())
+      return {
+        valid: false,
+        reasons: ['preflight_artifact_missing_or_unsafe'],
+      };
+  }
+  let preflight: Record<string, any>;
+  let samples: Array<Record<string, any>>;
+  let manifest: Record<string, any>;
+  try {
+    preflight = JSON.parse(fs.readFileSync(preflightFile, 'utf8'));
+    samples = jsonlRead(samplesFile);
+    manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
+  } catch {
+    return { valid: false, reasons: ['preflight_artifact_invalid'] };
+  }
+  if (
+    preflight.preflightHash !== qualification.preflightHash ||
+    sha256File(preflightFile) !== qualification.preflightFileHash ||
+    sha256File(samplesFile) !== qualification.sampleFileHash ||
+    sha256File(manifestFile) !== qualification.manifestFileHash ||
+    manifest.preflightHash !== qualification.preflightHash ||
+    manifest.preflightFileHash !== qualification.preflightFileHash ||
+    manifest.sampleFileHash !== qualification.sampleFileHash ||
+    hash(samples) !== qualification.sampleListHash ||
+    hash(samples) !== preflight.sampleListHash
+  )
+    reasons.push('preflight_or_sample_hash_mismatch');
+  const packetSamplesById = new Map(
+    samples.map((sample) => [sample.sampleId, sample]),
+  );
+  if (
+    report.samples.some((sample) => {
+      const packetSample = packetSamplesById.get(sample.sampleId);
+      return (
+        !packetSample ||
+        !isDeepStrictEqual(
+          sample.reviewEvidencePackage,
+          buildReviewEvidencePackage(packetSample as never),
+        )
+      );
+    })
+  )
+    reasons.push('judge_scored_sample_package_mismatch');
+  const reportSampleIds = report.samples
+    .map((sample) => sample.sampleId)
+    .sort();
+  const preflightSampleIds = Array.isArray(preflight.sampleIds)
+    ? [...preflight.sampleIds].sort()
+    : [];
+  if (
+    !isDeepStrictEqual(reportSampleIds, preflightSampleIds) ||
+    !isDeepStrictEqual(reportSampleIds, [...(manifest.sampleIds ?? [])].sort())
+  )
+    reasons.push('preflight_sample_ids_mismatch');
+  try {
+    const metadata = JSON.parse(
+      fs.readFileSync(path.join(runDirectory, 'run-metadata.json'), 'utf8'),
+    );
+    if (metadata.split !== 'dev' || preflight.split !== 'dev')
+      reasons.push('preflight_split_mismatch');
+    const independent = reassessPromptfoo(runDirectory, { persist: false });
+    if (independent.invalidRun) reasons.push('independent_run_invalid');
+    const independentSourceHashes = {
+      ...independent.sourceHashes,
+      independentResultsHash: hash(independent.results),
+      summaryFileSha256: sha256File(path.join(runDirectory, 'summary.json')),
+    };
+    const history = collectPreviouslyUsedCaseIds(
+      runDirectory,
+      [],
+      packetDirectory,
+    );
+    const binding = verifyJudgeValidationPreflightBinding({
+      binding: preflight as never,
+      runId: path.basename(runDirectory),
+      samples: samples as never,
+      priorUsedCaseIds: history.usedCaseIds,
+      independentReassessmentRevision: independent.reassessmentRevision,
+      independentSourceHashes,
+      sampleFileHash: sha256File(samplesFile),
+    });
+    if (!binding.valid) reasons.push(...binding.reasons);
+    if (
+      report.validationPreflight?.independentSourceHash !==
+      preflight.independentSourceHash
+    )
+      reasons.push('judge_report_preflight_source_mismatch');
+  } catch {
+    reasons.push('preflight_source_reassessment_failed');
+  }
+  return { valid: reasons.length === 0, reasons: [...new Set(reasons)] };
+}
+
 function jsonlWrite(file: string, rows: unknown[]) {
   fs.writeFileSync(
     file,
@@ -63,15 +227,7 @@ function jsonlWrite(file: string, rows: unknown[]) {
 export function buildHumanLabelTemplate(report: JudgeReport) {
   return report.samples.map((sample) => ({
     sampleId: sample.sampleId,
-    category: sample.category,
-    question: sample.question,
-    expectedStatus: sample.expectedStatus,
-    expectedFacts: sample.expectedFacts,
-    requiredEvidence: sample.requiredEvidence ?? [],
-    allowedEvidence: sample.allowedEvidence ?? sample.expectedEvidence ?? [],
-    toolReturns: sample.toolReturns ?? [],
-    rubric: sample.rubric,
-    candidateOutput: sample.candidateOutput,
+    reviewEvidencePackage: buildReviewEvidencePackage(sample),
     humanScores: Object.fromEntries(
       JUDGE_DIMENSIONS.map((dimension) => [dimension, null]),
     ),
@@ -95,7 +251,14 @@ export function analyzeHumanLabels(
   }>,
   graderErrors: Partial<Record<(typeof JUDGE_DIMENSIONS)[number], number>> = {},
   judgeResultsHash: string | null = null,
+  preflightArtifactCheck:
+    | boolean
+    | { valid: boolean; reasons: string[] } = false,
 ) {
+  const preflightArtifactsVerified =
+    typeof preflightArtifactCheck === 'boolean'
+      ? preflightArtifactCheck
+      : preflightArtifactCheck.valid;
   const expectedIds = new Set(report.samples.map((sample) => sample.sampleId));
   if (
     expectedIds.size !== report.samples.length ||
@@ -109,6 +272,30 @@ export function analyzeHumanLabels(
     report.evaluations.length
   )
     throw new Error('judge_sample_set_invalid');
+  const expectedBlindLabels = new Map(
+    buildHumanLabelTemplate(report).map((row) => [row.sampleId, row]),
+  );
+  const allowedBlindLabelFields = new Set([
+    'sampleId',
+    'reviewEvidencePackage',
+    'humanScores',
+    'humanNotes',
+    'annotationProvenance',
+  ]);
+  if (
+    labels.some((label) => {
+      const expected = expectedBlindLabels.get(label.sampleId);
+      return (
+        !expected ||
+        Object.keys(label).some((key) => !allowedBlindLabelFields.has(key)) ||
+        !isDeepStrictEqual(
+          (label as Record<string, unknown>).reviewEvidencePackage,
+          expected.reviewEvidencePackage,
+        )
+      );
+    })
+  )
+    throw new Error('calibration_evidence_package_mismatch');
   const judgeById = new Map(
     report.evaluations.map((evaluation) => [evaluation.sampleId, evaluation]),
   );
@@ -255,6 +442,41 @@ export function analyzeHumanLabels(
     Object.values(dimensionGates).every(
       (gate) => gate.sampleInformationSufficient,
     ) && metrics.sampleInformationSufficient;
+  const reportSampleIds = report.samples
+    .map((sample) => sample.sampleId)
+    .sort();
+  const labelSampleIds = labels.map((label) => label.sampleId).sort();
+  const preflight = report.validationPreflight;
+  const labelBinding = report.humanLabelBinding;
+  const preflightBound =
+    preflightArtifactsVerified &&
+    report.qualificationStatus === 'qualified_calibration_candidate' &&
+    report.diagnosticOnly === false &&
+    preflight?.verified === true &&
+    preflight.ready === true &&
+    typeof preflight.preflightHash === 'string' &&
+    typeof preflight.sampleListHash === 'string' &&
+    Array.isArray(preflight.sampleIds) &&
+    isDeepStrictEqual([...preflight.sampleIds].sort(), reportSampleIds) &&
+    isDeepStrictEqual(reportSampleIds, labelSampleIds) &&
+    labelBinding?.confirmedLabelsHash === hash(labels) &&
+    labelBinding?.sampleIdsHash === hash(labelSampleIds);
+  const preflightReasons =
+    typeof preflightArtifactCheck === 'boolean'
+      ? []
+      : preflightArtifactCheck.reasons;
+  const judgeEligibilityReasons = preflightBound
+    ? []
+    : [
+        ...new Set([
+          ...(preflightReasons.length
+            ? preflightReasons
+            : ['judge_preflight_or_human_packet_unbound']),
+        ]),
+      ];
+  const dimensionGatesPassed = Object.values(dimensionGates).every(
+    (gate) => gate.passed,
+  );
   return {
     schemaVersion: 2,
     runId: report.runId,
@@ -284,6 +506,15 @@ export function analyzeHumanLabels(
       minimumExactAgreement: 0.6,
       minimumQuadraticWeightedKappa: 0.6,
     },
+    judgeEligibilityReasons,
+    preflightBinding: {
+      verified: preflightBound,
+      preflightHash: preflight?.preflightHash ?? null,
+      sampleListHash: preflight?.sampleListHash ?? null,
+      sampleIds: preflight?.sampleIds ?? [],
+      labelSampleIdsHash: labelBinding?.sampleIdsHash ?? null,
+      labelsHash: labelBinding?.confirmedLabelsHash ?? null,
+    },
     judgeScoreCompleteness,
     annotationProvenance,
     calibrationCodeHash: hash([
@@ -300,9 +531,7 @@ export function analyzeHumanLabels(
       limitation:
         'Pilot calibration of these sampled dev answers only; not evidence of stable gateway routing, future Judge versions or general accuracy.',
     },
-    judgeEligibleForRanking: Object.values(dimensionGates).every(
-      (gate) => gate.passed,
-    ),
+    judgeEligibleForRanking: dimensionGatesPassed && preflightBound,
     metrics,
   };
 }
@@ -448,11 +677,16 @@ export function calibrate(runDirectory: string) {
           1;
     }
   }
+  const preflightArtifactCheck = verifyCalibrationPreflightArtifacts(
+    runDirectory,
+    report,
+  );
   const result = analyzeHumanLabels(
     report,
     labels,
     graderErrors,
     hash(rawResults),
+    preflightArtifactCheck,
   );
   const summaryFile = path.join(
     judgeDirectory,
@@ -481,6 +715,17 @@ export function calibrate(runDirectory: string) {
     throw new Error('calibration_public_summary_leak');
   if (!fs.existsSync(publicFile))
     fs.writeFileSync(publicFile, publicReport, { mode: 0o600, flag: 'wx' });
+  privateJson(path.join(judgeRoot, 'latest-calibration.json'), {
+    schemaVersion: 1,
+    runId: report.runId,
+    executionId: report.executionId ?? null,
+    reportPath: path.relative(judgeRoot, reportFile),
+    reportHash: hash(report),
+    summaryPath: path.relative(judgeRoot, summaryFile),
+    summaryHash: hash(result),
+    judgeEligibleForRanking: result.judgeEligibleForRanking,
+    updatedAt: new Date().toISOString(),
+  });
   return {
     stage: 'calibration_complete',
     annotatedSamples: result.annotatedSamples,

@@ -22,6 +22,8 @@ const call = (
 test('distinguishes a declared fixture tool from one actually invoked with matching arguments', () => {
   const capability = buildCapabilityCoverageAttempt({
     category: 'customer-policy',
+    caseTags: ['normal'],
+    expectedStatus: 'answered',
     selectedSkillIds: [],
     selectedMcpServers: ['user:commerce_fixture'],
     availableFixtureTools: [
@@ -42,6 +44,13 @@ test('distinguishes a declared fixture tool from one actually invoked with match
       call(1, 'get_order', { order_id: 'ORD-101' }),
       call(2, 'search_policy', { market: 'US' }, false),
     ],
+    observedToolNames: [
+      'mcp__commerce_fixture__get_order',
+      'mcp__commerce_fixture__search_policy',
+    ],
+    actualStatus: 'answered',
+    businessPass: false,
+    measurementValid: true,
     turns: [
       {
         turnIndex: 1,
@@ -61,7 +70,6 @@ test('distinguishes a declared fixture tool from one actually invoked with match
       },
     ],
     turnEvidenceComplete: true,
-    routingOracleDeclared: false,
   });
   expect(capability.requiredToolGroups).toEqual([
     {
@@ -88,6 +96,8 @@ test('distinguishes a declared fixture tool from one actually invoked with match
 test('reports enabled topology, domain coverage, unavailable tools, failures and unscored routing', () => {
   const base = buildCapabilityCoverageAttempt({
     category: 'product-compare',
+    caseTags: ['normal'],
+    expectedStatus: 'answered',
     selectedSkillIds: [],
     selectedMcpServers: ['user:commerce_fixture'],
     availableFixtureTools: ['mcp__commerce_fixture__list_products'],
@@ -97,6 +107,10 @@ test('reports enabled topology, domain coverage, unavailable tools, failures and
       { name: 'get_order', arguments: { order_id: 'ORD-100' } },
     ],
     calls: [call(1, 'list_products', { category: 'cable' })],
+    observedToolNames: ['mcp__commerce_fixture__list_products'],
+    actualStatus: 'answered',
+    businessPass: true,
+    measurementValid: true,
     turns: [
       {
         turnIndex: 1,
@@ -115,7 +129,6 @@ test('reports enabled topology, domain coverage, unavailable tools, failures and
       },
     ],
     turnEvidenceComplete: true,
-    routingOracleDeclared: false,
   });
   const report = summarizeCapabilityCoverage([
     { capabilityCoverage: base },
@@ -157,15 +170,21 @@ test('reports enabled topology, domain coverage, unavailable tools, failures and
 test('does not claim skill or MCP routing coverage from a configured-but-unused capability', () => {
   const attempt = buildCapabilityCoverageAttempt({
     category: 'ad-review',
+    caseTags: ['empty'],
+    expectedStatus: 'not_found',
     selectedSkillIds: ['catalog-search'],
     selectedMcpServers: ['user:commerce_fixture', 'user:commerce_other'],
     availableFixtureTools: [],
     fixtureRuntimeStatus: 'missing',
     requiredTools: [],
     calls: [],
+    observedToolNames: [],
+    actualStatus: 'not_found',
+    businessPass: null,
+    measurementValid: false,
+    measurementFailure: 'tool_unavailable',
     turns: [],
     turnEvidenceComplete: false,
-    routingOracleDeclared: false,
   });
   const summary = summarizeCapabilityCoverage([
     { capabilityCoverage: attempt },

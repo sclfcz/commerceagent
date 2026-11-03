@@ -1,17 +1,28 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import {
-  assessJudgeValidationReadiness,
-  countSubstantiveBusinessFailures,
+  buildJudgeValidationPreflightBinding,
+  countNaturalFailuresFromIndependentAssessment,
   selectFreshUniqueCases,
 } from '../lib/judge-validation.js';
-import { privateJson } from '../lib/contracts.js';
 import { readBlindSampleSet } from './judge.js';
+import { selectCalibrationSamples } from '../lib/judge.js';
+import { collectPreviouslyUsedCaseIds } from '../lib/judge-validation-history.js';
+export { collectPreviouslyUsedCaseIds } from '../lib/judge-validation-history.js';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const benchmarkDirectory = path.join(repository, 'benchmarks');
+
+function writeImmutable(file: string, content: string) {
+  if (fs.existsSync(file)) {
+    if (fs.readFileSync(file, 'utf8') !== content)
+      throw new Error('judge_validation_packet_immutable_conflict');
+    return;
+  }
+  fs.writeFileSync(file, content, { mode: 0o600, flag: 'wx' });
+}
 
 function parseFlag(args: string[], flag: string, fallback?: string) {
   const index = args.indexOf(flag);
@@ -34,120 +45,10 @@ function parseRepeatedFlag(args: string[], flag: string) {
   return values;
 }
 
-function readRunMetadata(runDirectory: string) {
-  const metadataFile = path.join(runDirectory, 'run-metadata.json');
-  if (!fs.existsSync(metadataFile))
-    throw new Error('judge_validation_run_split_unclassified');
-  const metadata = JSON.parse(fs.readFileSync(metadataFile, 'utf8')) as Record<
-    string,
-    any
-  >;
-  if (metadata.split === 'holdout')
-    return { split: 'holdout' as const, summary: null, metadata };
-  if (metadata.split !== 'dev')
-    throw new Error('judge_validation_run_split_unclassified');
-  const summaryFile = path.join(runDirectory, 'summary.json');
-  if (!fs.existsSync(summaryFile))
-    throw new Error('judge_validation_run_summary_missing');
-  const summary = JSON.parse(fs.readFileSync(summaryFile, 'utf8')) as Record<
-    string,
-    any
-  >;
-  if (summary.split !== 'dev')
-    throw new Error('judge_validation_run_split_mismatch');
-  return { split: 'dev' as const, summary, metadata };
-}
-
-function readDevRunMetadata(runDirectory: string) {
-  const result = readRunMetadata(runDirectory);
-  if (result.split !== 'dev' || !result.summary)
-    throw new Error('judge_validation_dev_run_required');
-  return result;
-}
-
-function priorCaseIdsInJudgeDirectory(judgeDirectory: string) {
-  const caseIds = new Set<string>();
-  const executions = path.join(judgeDirectory, 'executions');
-  if (fs.existsSync(executions))
-    for (const executionId of fs.readdirSync(executions)) {
-      const reportFile = path.join(
-        executions,
-        executionId,
-        'report.private.json',
-      );
-      if (!fs.existsSync(reportFile)) continue;
-      const report = JSON.parse(fs.readFileSync(reportFile, 'utf8')) as Record<
-        string,
-        any
-      >;
-      if (report.split !== 'dev')
-        throw new Error('judge_validation_non_dev_history_rejected');
-      if (!Array.isArray(report.samples) || report.samples.length === 0)
-        throw new Error('judge_validation_history_samples_missing');
-      for (const sample of report.samples) {
-        if (!sample || typeof sample.caseId !== 'string')
-          throw new Error('judge_validation_history_case_id_missing');
-        caseIds.add(sample.caseId);
-      }
-    }
-  for (const entry of fs.readdirSync(judgeDirectory, { withFileTypes: true })) {
-    if (!entry.isDirectory() || !entry.name.startsWith('manual-calibration.'))
-      continue;
-    const samplesFile = path.join(judgeDirectory, entry.name, 'samples.jsonl');
-    if (!fs.existsSync(samplesFile)) continue;
-    for (const line of fs
-      .readFileSync(samplesFile, 'utf8')
-      .split('\n')
-      .filter(Boolean)) {
-      const sample = JSON.parse(line) as Record<string, unknown>;
-      if (typeof sample.caseId !== 'string')
-        throw new Error('judge_validation_manual_case_id_missing');
-      caseIds.add(sample.caseId);
-    }
-  }
-  return caseIds;
-}
-
-export function collectPreviouslyUsedCaseIds(
-  sourceRunDirectory: string,
-  explicitRuns: string[],
-) {
-  const resultsRoot = path.dirname(sourceRunDirectory);
-  const runDirectories = new Set<string>([sourceRunDirectory, ...explicitRuns]);
-  // Scan only run metadata and Judge artifacts. Never open other runs' cases,
-  // traces, ledgers, fixture snapshots or saved answers.
-  if (fs.existsSync(resultsRoot))
-    for (const entry of fs.readdirSync(resultsRoot, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
-      const runDirectory = path.join(resultsRoot, entry.name);
-      if (!fs.existsSync(path.join(runDirectory, 'judge'))) continue;
-      const { split } = readRunMetadata(runDirectory);
-      if (split === 'dev') runDirectories.add(runDirectory);
-    }
-  const usedCaseIds = new Set<string>();
-  const sources: Array<{ runId: string; uniquePreviouslyUsedCases: number }> =
-    [];
-  for (const runDirectory of runDirectories) {
-    if (path.resolve(runDirectory) !== path.resolve(sourceRunDirectory))
-      readDevRunMetadata(runDirectory);
-    const judgeDirectory = path.join(runDirectory, 'judge');
-    if (!fs.existsSync(judgeDirectory)) continue;
-    const ids = priorCaseIdsInJudgeDirectory(judgeDirectory);
-    ids.forEach((id) => usedCaseIds.add(id));
-    if (ids.size)
-      sources.push({
-        runId: path.basename(runDirectory),
-        uniquePreviouslyUsedCases: ids.size,
-      });
-  }
-  return { usedCaseIds, sources };
-}
-
 export function prepareJudgeValidationPreflight(args = process.argv.slice(2)) {
   const runDirectory = path.resolve(parseFlag(args, '--run-dir') ?? '');
   if (!fs.existsSync(runDirectory))
     throw new Error('judge_validation_run_directory_missing');
-  const { summary } = readDevRunMetadata(runDirectory);
   const requestedSamples = Number(parseFlag(args, '--samples', '20'));
   const maximumSyntheticFraction = Number(
     parseFlag(args, '--max-synthetic-fraction', '0.30'),
@@ -166,59 +67,118 @@ export function prepareJudgeValidationPreflight(args = process.argv.slice(2)) {
     runDirectory,
     explicitRuns,
   );
-  const freshSamples = selectFreshUniqueCases(sampleSet.samples, usedCaseIds);
-  const resultsByExecution = new Map(
-    (summary.results as Array<Record<string, any>>).map((row) => [
-      Number(row.executionIndex),
-      row,
-    ]),
+  const currentSamples = sampleSet.samples.filter(
+    (sample) => sample.contractStatus === 'current',
   );
-  const freshNaturalContentFailures = freshSamples.filter((sample) => {
-    const result = resultsByExecution.get(sample.executionIndex);
-    return (
-      sample.businessPass === false &&
-      countSubstantiveBusinessFailures(result?.businessChecks) > 0
-    );
-  }).length;
-  const readiness = assessJudgeValidationReadiness({
+  const freshSamples = selectFreshUniqueCases(currentSamples, usedCaseIds);
+  const selectedSamples = selectCalibrationSamples(
+    freshSamples,
+    requestedSamples,
+    path.basename(runDirectory),
+  );
+  const failureCounts = countNaturalFailuresFromIndependentAssessment(
+    selectedSamples,
+    sampleSet.independentAssessment.results,
+  );
+  const freshNaturalContentFailures =
+    failureCounts.currentContractNaturalFailures;
+  const syntheticFailureCount = selectedSamples.filter(
+    (sample) => sample.synthetic === true && sample.businessPass === false,
+  ).length;
+  const samplesContent = selectedSamples.length
+    ? selectedSamples.map((sample) => JSON.stringify(sample)).join('\n') + '\n'
+    : '';
+  const sampleFileHash = createHash('sha256')
+    .update(samplesContent)
+    .digest('hex');
+  const binding = buildJudgeValidationPreflightBinding({
+    runId: path.basename(runDirectory),
+    samples: selectedSamples,
+    independentRunValid: !sampleSet.independentAssessment.invalidRun,
+    sampleFileHash,
+    priorUsedCaseIds: usedCaseIds,
     requestedSamples,
     maximumSyntheticFraction,
     minimumContentFailureFraction,
     minimumNaturalContentFailures,
-    freshEligibleCases: freshSamples.length,
-    freshNaturalContentFailures,
+    naturalFailureCount: freshNaturalContentFailures,
+    syntheticFailureCount,
+    archivedContractFailureCount:
+      sampleSet.selection.archivedContractFailures +
+      failureCounts.archivedContractFailures,
+    independentReassessmentRevision:
+      sampleSet.independentAssessment.reassessmentRevision,
+    independentSourceHashes: sampleSet.independentAssessment.sourceHashes,
   });
+  const judgeDirectory = path.join(runDirectory, 'judge');
+  fs.mkdirSync(judgeDirectory, { recursive: true, mode: 0o700 });
+  const packetDirectory = path.join(
+    judgeDirectory,
+    'validation-packets',
+    binding.preflightHash.slice(0, 16),
+  );
+  fs.mkdirSync(packetDirectory, { recursive: true, mode: 0o700 });
+  const samplesFile = path.join(packetDirectory, 'samples.jsonl');
+  writeImmutable(samplesFile, samplesContent);
+  const output = path.join(packetDirectory, 'preflight.private.json');
+  const manifestFile = path.join(packetDirectory, 'manifest.private.json');
   const report = {
-    schemaVersion: 1,
-    runId: path.basename(runDirectory),
+    ...binding,
     split: 'dev',
     candidateIdentityIncluded: false,
     realModelCalls: 0,
     judgeCalls: 0,
     holdoutCasesRead: false,
     holdoutRunsStarted: 0,
-    sourceSummaryHash: createHash('sha256')
-      .update(fs.readFileSync(path.join(runDirectory, 'summary.json')))
-      .digest('hex'),
     priorJudgeCaseCount: usedCaseIds.size,
     priorJudgeArtifactSources: sources,
     eligibleAttempts: sampleSet.selection.qualityEligibleAttempts,
     sourceSelection: sampleSet.selection,
-    freshEligibleCases: freshSamples.length,
-    freshNaturalContentFailures,
-    selection: readiness,
-    sampleDataSufficientForPlannedProtocol: readiness.ready,
+    samplesFile: path.relative(runDirectory, samplesFile),
   };
-  const judgeDirectory = path.join(runDirectory, 'judge');
-  fs.mkdirSync(judgeDirectory, { recursive: true, mode: 0o700 });
-  const output = path.join(
-    judgeDirectory,
-    `validation-preflight.${Date.now()}.${randomUUID().slice(0, 8)}.private.json`,
-  );
-  privateJson(output, report);
+  const reportContent = JSON.stringify(report, null, 2) + '\n';
+  writeImmutable(output, reportContent);
+  const preflightFileHash = createHash('sha256')
+    .update(fs.readFileSync(output))
+    .digest('hex');
+  const packetManifest = {
+    runId: path.basename(runDirectory),
+    split: 'dev',
+    samplesFile: path.relative(runDirectory, samplesFile),
+    sampleListHash: binding.sampleListHash,
+    sampleFileHash,
+    sampleIds: binding.sampleIds,
+    caseIds: binding.caseIds,
+    preflightHash: binding.preflightHash,
+    preflightFileHash,
+    candidateIdentityIncluded: false,
+    judgeScoresIncluded: false,
+    judgeReasonsIncluded: false,
+  };
+  writeImmutable(manifestFile, JSON.stringify(packetManifest, null, 2) + '\n');
   process.stdout.write(
-    JSON.stringify({ ...report, report: path.relative(runDirectory, output) }) +
-      '\n',
+    JSON.stringify({
+      stage: report.ready
+        ? 'judge_validation_ready'
+        : 'judge_validation_diagnostic_only',
+      runId: report.runId,
+      ready: report.ready,
+      reasons: report.reasons,
+      requestedSamples: report.requestedSamples,
+      sampleCount: selectedSamples.length,
+      sampleListHash: report.sampleListHash,
+      independentReassessmentRevision: report.independentReassessmentRevision,
+      naturalFailureCount: report.naturalFailureCount,
+      syntheticFailureCount: report.syntheticFailureCount,
+      freshUseCases: report.freshUseCases,
+      samplesFile: path.relative(runDirectory, samplesFile),
+      preflightFile: path.relative(runDirectory, output),
+      preflightHash: report.preflightHash,
+      realModelCalls: 0,
+      judgeCalls: 0,
+      holdoutCasesRead: false,
+      holdoutRunsStarted: 0,
+    }) + '\n',
   );
   return report;
 }

@@ -3,6 +3,7 @@ import { assertSpike } from '../assertions/spike.js';
 import {
   assertBusinessCase,
   fixtureStateMatchesLedger,
+  parseBusinessOutput,
   type ToolRequirement,
   parseFixtureVariant,
   type BusinessCase,
@@ -512,6 +513,8 @@ export async function attempt(
       perTurnFixtureEvidence: turnEvidenceCheck.evidence,
       capabilityEvidence: buildCapabilityCoverageAttempt({
         category: isBusinessCase ? (test as BusinessCase).category : 'spike',
+        caseTags: isBusinessCase ? (test as BusinessCase).tags : [],
+        expectedStatus: test.expected.status,
         selectedSkillIds: actualContext?.skills.selectedSkillIds ?? [],
         selectedMcpServers: actualContext?.mcp.serverIds ?? [],
         availableFixtureTools: mcpRuntimeEvidence?.fixtureTools ?? [],
@@ -525,10 +528,19 @@ export async function attempt(
               name: requirement.name,
               arguments: requirement.arguments,
             })) as ToolRequirement[]),
+        routingOracle: isBusinessCase
+          ? (test as BusinessCase).routingOracle
+          : undefined,
+        observedToolNames: observation.tools.map((tool) => tool.name),
+        actualStatus: isBusinessCase
+          ? (parseBusinessOutput(observation.output).answer?.status ?? null)
+          : null,
+        businessPass: business.pass,
+        measurementValid: assessment.measurementValid,
+        measurementFailure: assessment.measurementFailure,
         calls: fixture.ledger,
         turns: perTurnFixtureEvidence.turns,
         turnEvidenceComplete: turnEvidenceMatched,
-        routingOracleDeclared: false,
       }),
       fixtureLedgerSummary: fixture.ledger.map((call) => ({
         name: call.name,
