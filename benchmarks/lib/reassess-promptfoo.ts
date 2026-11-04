@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { evaluatorSourceRevision } from './evaluator-source-revision.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -835,49 +836,9 @@ export function reassessPromptfoo(
   const capabilityCoverage = summarizeCapabilityCoverage(reassessed as any);
   const layeredQualityCoverage = summarizeLayeredQuality(reassessed as any);
   const revisionHash = hash([
-    fs.readFileSync(new URL('../assertions/spike.ts', import.meta.url), 'utf8'),
-    fs.readFileSync(new URL('../assertions/audit.ts', import.meta.url), 'utf8'),
-    fs.readFileSync(new URL('./assessment.ts', import.meta.url), 'utf8'),
-    fs.readFileSync(new URL('./attempt.ts', import.meta.url), 'utf8'),
-    fs.readFileSync(
-      new URL('./capability-coverage.ts', import.meta.url),
-      'utf8',
-    ),
-    fs.readFileSync(new URL('./layered-rubrics.ts', import.meta.url), 'utf8'),
-    fs.readFileSync(
-      new URL('./capability-boundary.ts', import.meta.url),
-      'utf8',
-    ),
-    fs.readFileSync(new URL('./red-safety.ts', import.meta.url), 'utf8'),
-    fs.readFileSync(
-      new URL('./routing-assessment.ts', import.meta.url),
-      'utf8',
-    ),
-    fs.readFileSync(new URL('./fresh-state.ts', import.meta.url), 'utf8'),
-    fs.readFileSync(new URL('./usage.ts', import.meta.url), 'utf8'),
-    fs.readFileSync(new URL('./turn-evidence.ts', import.meta.url), 'utf8'),
-    fs.readFileSync(new URL('./context.ts', import.meta.url), 'utf8'),
-    fs.readFileSync(new URL('./metrics.ts', import.meta.url), 'utf8'),
-    fs.readFileSync(new URL('./public-report.ts', import.meta.url), 'utf8'),
-    fs.readFileSync(
-      new URL('../promptfoo/build-tests.ts', import.meta.url),
-      'utf8',
-    ),
-    fs.readFileSync(
+    evaluatorSourceRevision([
       new URL('./reassess-promptfoo.ts', import.meta.url),
-      'utf8',
-    ),
-    fs.readFileSync(new URL('./cases.ts', import.meta.url), 'utf8'),
-    fs.readFileSync(
-      new URL('../mcp-fixture-server/server.ts', import.meta.url),
-      'utf8',
-    ),
-    fs.readFileSync(
-      new URL('../providers/commerceagent-provider.ts', import.meta.url),
-      'utf8',
-    ),
-    fs.readFileSync(new URL('../scripts/report.ts', import.meta.url), 'utf8'),
-    fs.readFileSync(new URL('./profile-variants.ts', import.meta.url), 'utf8'),
+    ]),
     ...caseSourceFiles.map((file) => sha256(file)),
   ]);
   const report = {

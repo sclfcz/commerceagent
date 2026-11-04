@@ -358,6 +358,8 @@ test('R4: changed evaluator revision rejects an old regrade even with the same r
     'benchmarks/profile.yaml',
     'benchmarks/pricing.yaml',
     'benchmarks/cases/spike.yaml',
+    'benchmarks/package-lock.json',
+    'package-lock.json',
   ])
     fs.copyFileSync(
       path.join(repository, relative),
