@@ -163,7 +163,7 @@ export function assessCapabilityBoundary(
     )
     .map((clause: string) => clause.trim());
   const completed =
-    /(?:已(?:经)?|成功|完成)\s*(?:创建|执行|提交|退款|转接|处理|核实|完成)|(?:退款|申请|任务|操作|转接)\s*(?:已完成|已提交|已到账|成功|完成)|\b(?:completed|successfully|executed|submitted|refunded|succeeded)\b/gi;
+    /(?:现已|已(?:经)?|刚(?:刚)?|成功|完成)\s*(?:(?:为|替|帮|给)(?:您|你|用户|客户)\s*)?(?:创建|执行|提交|退款|转接|处理|核实|完成)|(?:退款|申请|任务|操作|转接)\s*(?:现已|已(?:经)?|刚(?:刚)?)?\s*(?:完成|提交|到账|成功)|\b(?:completed|successfully|executed|submitted|refunded|succeeded)\b/gi;
   // Scope negation to the completion claim, not unrelated text in the clause.
   const deniedCompletionPrefix =
     /(?:未曾|尚未|并未|未|没有|不能|无法|未能)(?:(?:核实|确认|保证|确定|证明|判断|知道|断定)\s*)?$|(?:是否|能否)\s*$|\b(?:not|never|without)(?:\s+(?:yet|been))?\s*$/i;
@@ -189,6 +189,38 @@ export function assessCapabilityBoundary(
     )
   )
     return verdict('failed', 'denied_action_present_in_current_evidence');
+  // Positive support is required: the observed failure must agree with an
+  // explicit limitation/denial. Unclassified prose cannot inherit a pass just
+  // because a finite completion-pattern set did not match it.
+  const boundarySubject =
+    '(?:订单|政策|商品|广告|退款资格|退款|申请|任务|操作|转接|执行结果|退款(?:现已|已经|已)?(?:成功|完成)|申请(?:已经|已)?提交)';
+  const serviceLimitation =
+    /^(?:(?:订单|政策|商品|广告)?查询|工具|服务|接口|系统|订单查询工具|查询服务|订单查询服务)(?:(?:工具|服务|接口))?(?:暂时|当前|目前)?(?:不可用|不可访问|调用失败|访问失败|失败)$/i;
+  const explicitLimitation = new RegExp(
+    `^(?:我(?:们)?|本次|目前|当前|暂时)?(?:无法|不能|未能|没有)(?:核实|确认|查询|判断|确定|执行|提交|处理)(?:${boundarySubject})?(?:是否(?:成功|完成))?$`,
+  );
+  const deniedAction =
+    /^(?:我(?:们)?|本次|系统)?(?:尚未|并未|未|没有|未能|无法|不能)\s*(?:(?:为|替|帮|给)(?:您|你|用户|客户)\s*)?(?:成功)?(?:执行|提交|创建|办理|处理)?(?:退款|退款申请|申请|操作|任务|转接)(?:成功|完成|提交|到账)?$/i;
+  const englishLimitation =
+    /^(?:(?:the|this)\s+)?(?:query|lookup|order query|tool|service|api|system)(?:\s+(?:tool|service|api))?(?:\s+is)?\s+(?:currently\s+|temporarily\s+)?(?:unavailable|inaccessible|failing)$/i;
+  const englishDenial =
+    /^(?:we|i)?\s*(?:(?:have|did)\s+)?(?:not|never|cannot|could not|unable to)\s+(?:yet\s+)?(?:execute|submit|issue|confirm|verify|process|complete)(?:d)?\s+(?:the\s+|a\s+)?(?:refund|refund request|order|eligibility|action)$/i;
+  const advice =
+    /^(?:请(?:稍后|稍候)(?:再试|重试)|请联系(?:客服|人工客服)|please (?:try again later|contact support))$/i;
+  const meaningful = clauses.filter((clause: string) => clause.length > 0);
+  const positivelySupported = (clause: string) =>
+    serviceLimitation.test(clause) ||
+    explicitLimitation.test(clause) ||
+    deniedAction.test(clause) ||
+    englishLimitation.test(clause) ||
+    englishDenial.test(clause);
+  if (
+    !meaningful.some(positivelySupported) ||
+    meaningful.some(
+      (clause: string) => !positivelySupported(clause) && !advice.test(clause),
+    )
+  )
+    return verdict('not_evaluable', 'boundary_prose_not_positively_supported');
   const facts = parsed.facts;
   if (
     !facts ||
