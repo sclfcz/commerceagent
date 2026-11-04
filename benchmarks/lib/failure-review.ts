@@ -730,7 +730,7 @@ export async function reviewFailures(
             const reference = references.find(
               (item) => item.caseId === observation.caseId,
             );
-            return test && reference
+            return test && reference && independent?.reassessmentRevision
               ? [
                   [
                     observation.executionIndex,
@@ -738,6 +738,7 @@ export async function reviewFailures(
                       evaluationIdentity: buildRegradeEvaluatorIdentity(
                         test,
                         reference,
+                        independent.reassessmentRevision,
                       ),
                       independentResult:
                         independentRows.get(observation.executionIndex) ?? null,

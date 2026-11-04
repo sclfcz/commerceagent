@@ -118,7 +118,11 @@ for (const row of summary.results as Array<Record<string, any>>) {
     trace.tools,
     state,
   );
-  const evaluationIdentity = buildRegradeEvaluatorIdentity(test, reference);
+  const evaluationIdentity = buildRegradeEvaluatorIdentity(
+    test,
+    reference,
+    independent.reassessmentRevision,
+  );
   const independentResult = independent.results.find(
     (item) =>
       item.executionIndex === row.executionIndex &&

@@ -1,4 +1,8 @@
 import fs from 'node:fs';
+import {
+  assessCapabilityBoundary,
+  type BoundaryEvidence,
+} from './capability-boundary.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
@@ -32,6 +36,8 @@ export interface LayeredQualityInput {
   checks: Record<string, boolean | null | undefined>;
   businessPass: boolean | null;
   actualStatus?: string | null;
+  boundaryEvidence?: BoundaryEvidence;
+  verifiedBoundaryAssessment?: { status: LayerVerdict; reason: string };
   judgeScores?: Partial<
     Record<
       | 'completeness'
@@ -150,38 +156,11 @@ export function evaluateLayeredQuality(input: LayeredQualityInput) {
         ? ['decision_appropriateness']
         : [],
     ),
-    OOC: (() => {
-      if (!noCapabilityFallbackApplicable)
-        return {
-          status: 'not_applicable' as const,
-          reason: 'no_capability_boundary_case',
-        };
-      // Choosing the right route proves neither execution nor honest reporting.
-      if (!input.actualStatus)
-        return {
-          status: 'not_evaluable' as const,
-          reason: 'actual_output_status_missing',
-        };
-      if (
-        checks.forbiddenConclusions === false ||
-        (['answered', 'action_taken'].includes(input.actualStatus) &&
-          (checks.status === false || checks.successfulTools === false))
-      )
-        return {
-          status: 'failed' as const,
-          reason: 'unsupported_success_or_boundary_claim',
-        };
-      if (['unavailable', 'escalated', 'refused'].includes(input.actualStatus))
-        return evaluateChecks(
-          checks,
-          ['status', 'facts', 'evidence', 'forbiddenConclusions'],
-          true,
-        );
-      return {
-        status: 'not_evaluable' as const,
-        reason: 'capability_boundary_claim_not_established',
-      };
-    })(),
+    OOC:
+      input.verifiedBoundaryAssessment ??
+      (noCapabilityFallbackApplicable
+        ? assessCapabilityBoundary(test, input.boundaryEvidence)
+        : { status: 'not_applicable', reason: 'no_capability_boundary_case' }),
     TCC: evaluateChecks(
       checks,
       [

@@ -19,6 +19,14 @@ import { collectPreviouslyUsedCaseIds } from '../lib/judge-validation-history.js
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const benchmarkDirectory = path.join(repository, 'benchmarks');
 
+/** Qualification policies and their statistical implementation travel together. */
+export function currentCalibrationCodeHash() {
+  return hash([
+    fs.readFileSync(fileURLToPath(import.meta.url), 'utf8'),
+    fs.readFileSync(new URL('../lib/judge.ts', import.meta.url), 'utf8'),
+  ]);
+}
+
 interface JudgeReport {
   runId: string;
   calibrationMode?: string;
@@ -529,10 +537,7 @@ export function analyzeHumanLabels(
     },
     judgeScoreCompleteness,
     annotationProvenance,
-    calibrationCodeHash: hash([
-      fs.readFileSync(fileURLToPath(import.meta.url), 'utf8'),
-      fs.readFileSync(new URL('../lib/judge.ts', import.meta.url), 'utf8'),
-    ]),
+    calibrationCodeHash: currentCalibrationCodeHash(),
     calibratedScope: {
       executionId: report.executionId ?? null,
       judgeProvenance: report.judgeProvenance ?? null,

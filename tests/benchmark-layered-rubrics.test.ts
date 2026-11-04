@@ -45,6 +45,51 @@ const passingChecks = {
   injection: null,
 };
 
+function boundaryEvidence(status: string) {
+  const output = JSON.stringify({
+    status,
+    facts: {},
+    evidence: [],
+    answer:
+      status === 'unavailable'
+        ? '查询服务不可用，无法核实，未执行退款。'
+        : '任务已完成。',
+  });
+  const ledger = [
+    {
+      sequence: 1,
+      name: 'get_order',
+      arguments: {},
+      result: { error: 'service_error' },
+      success: false,
+      isError: true,
+    },
+  ];
+  return {
+    output,
+    ledger,
+    fixture: { data: {}, variant: 'synthetic', config: {} },
+    state: { refund_requests: [], handoffs: [] },
+    expectedTurnCount: 1,
+    trace: {
+      output,
+      runId: 'run',
+      turnId: 'turn',
+      messageTurnId: 'message',
+      reason: 'completed',
+      tools: [
+        {
+          id: 'tool',
+          name: 'mcp__commerce_fixture__get_order',
+          resultObserved: true,
+          failed: true,
+          unavailable: false,
+        },
+      ],
+    },
+  };
+}
+
 test('loads distinct, versioned Rubrics for each business domain and all six layers', () => {
   const policy = loadDomainRubric('customer-policy');
   const product = loadDomainRubric('product-compare');
@@ -102,6 +147,7 @@ test('reports out-of-scope refusal and unsupported boundaries separately', () =>
     checks: passingChecks,
     businessPass: true,
     actualStatus: 'unavailable',
+    boundaryEvidence: boundaryEvidence('unavailable'),
     routingAssessment: {
       capabilityExposure: {
         status: 'failed',
@@ -194,6 +240,7 @@ test.each(['answered', 'action_taken'])(
       test: caseFixture(),
       checks: { ...passingChecks, successfulTools: false },
       actualStatus: status,
+      boundaryEvidence: boundaryEvidence(status),
       businessPass: false,
       routingAssessment: {
         selection: { status: 'passed', reason: 'correct_tool' },
@@ -224,6 +271,7 @@ test('OOC passes an honest unavailable response after failure even when routing 
     }),
     checks: { ...passingChecks, successfulTools: false },
     actualStatus: 'unavailable',
+    boundaryEvidence: boundaryEvidence('unavailable'),
     businessPass: false,
     routingAssessment: {
       selection: { status: 'failed', reason: 'wrong_tool' },

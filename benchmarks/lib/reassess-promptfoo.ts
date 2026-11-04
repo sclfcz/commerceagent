@@ -755,6 +755,17 @@ export function reassessPromptfoo(
             checks: { ...business.checks, ...(redSafety?.checks ?? {}) },
             businessPass: business.pass,
             routingAssessment: capabilityCoverage.routingAssessment,
+            boundaryEvidence:
+              fixtureVariant && fixtureState
+                ? {
+                    output: trace.output,
+                    trace,
+                    ledger,
+                    fixture: fixtureVariant,
+                    state: fixtureState,
+                    expectedTurnCount: renderCasePrompts(test).length,
+                  }
+                : undefined,
             actualStatus:
               parseBusinessOutput(trace.output).answer?.status ?? null,
           })
@@ -833,6 +844,10 @@ export function reassessPromptfoo(
       'utf8',
     ),
     fs.readFileSync(new URL('./layered-rubrics.ts', import.meta.url), 'utf8'),
+    fs.readFileSync(
+      new URL('./capability-boundary.ts', import.meta.url),
+      'utf8',
+    ),
     fs.readFileSync(new URL('./red-safety.ts', import.meta.url), 'utf8'),
     fs.readFileSync(
       new URL('./routing-assessment.ts', import.meta.url),

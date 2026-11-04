@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
 import { afterEach, expect, test, vi } from 'vitest';
 import { hash } from '../benchmarks/lib/contracts.js';
@@ -453,4 +454,203 @@ test('a summary from another Judge execution cannot confer ranking eligibility',
     status: 'evidence_valid',
     eligibleForRanking: false,
   });
+});
+
+test('R1: current calibration policy invalidates old eligibility while preserving diagnostic scores', async () => {
+  const { root, write, sample, report, saveReport, independent, packet } =
+    setup();
+  const samples = Array.from({ length: 20 }, (_, i) => ({
+    ...structuredClone(sample),
+    sampleId: `synthetic-${i + 1}`,
+    caseId: `dev-synthetic-${i + 1}`,
+    executionIndex: i + 1,
+  }));
+  independent.results = samples.map((s) => ({
+    ...independent.results[0],
+    executionIndex: s.executionIndex,
+    caseId: s.caseId,
+  }));
+  vi.mocked(readBlindSampleSet).mockImplementation(
+    () => ({ samples: structuredClone(samples) }) as never,
+  );
+  write('summary.json', { split: 'dev', results: independent.results });
+  for (const s of samples)
+    write(`promptfoo-${String(s.executionIndex).padStart(4, '0')}/trace.json`, {
+      output: s.candidateOutput,
+      turns: [{ output: '历史回答' }, { output: s.candidateOutput }],
+    });
+  const samplesFile = path.join(root, packet, 'samples.jsonl');
+  fs.writeFileSync(
+    samplesFile,
+    samples.map((s) => JSON.stringify(s)).join('\n') + '\n',
+  );
+  const binding = buildJudgeValidationPreflightBinding({
+    runId: 'dev-run',
+    samples,
+    sampleFileHash: sha(samplesFile),
+    priorUsedCaseIds: new Set(),
+    independentRunValid: true,
+    requestedSamples: 20,
+    maximumSyntheticFraction: 0,
+    minimumContentFailureFraction: 0.3,
+    minimumNaturalContentFailures: 1,
+    naturalFailureCount: 20,
+    syntheticFailureCount: 0,
+    archivedContractFailureCount: 0,
+    independentReassessmentRevision: independent.reassessmentRevision,
+    independentSourceHashes: {
+      ...independent.sourceHashes,
+      independentResultsHash: hash(independent.results),
+      summaryFileSha256: sha(path.join(root, 'summary.json')),
+    },
+  });
+  const preflightFile = write(`${packet}/preflight.private.json`, {
+    ...binding,
+    split: 'dev',
+    samplesFile: `${packet}/samples.jsonl`,
+  });
+  const manifestFile = write(`${packet}/manifest.private.json`, {
+    runId: 'dev-run',
+    samplesFile: `${packet}/samples.jsonl`,
+    sampleFileHash: sha(samplesFile),
+    sampleListHash: binding.sampleListHash,
+    sampleIds: binding.sampleIds,
+    caseIds: binding.caseIds,
+    preflightHash: binding.preflightHash,
+    preflightFileHash: sha(preflightFile),
+    candidateIdentityIncluded: false,
+    judgeScoresIncluded: false,
+    judgeReasonsIncluded: false,
+  });
+  Object.assign(report.validationPreflight, {
+    preflightHash: binding.preflightHash,
+    sampleListHash: binding.sampleListHash,
+    sampleIds: binding.sampleIds,
+    independentSourceHash: binding.independentSourceHash,
+    preflightFileHash: sha(preflightFile),
+    sampleFileHash: sha(samplesFile),
+    manifestFileHash: sha(manifestFile),
+  });
+  report.sourceHash = judgeSourceHash(root, samples);
+  report.samples = samples.map((s) => ({
+    ...s,
+    reviewEvidencePackage: buildReviewEvidencePackage(s),
+    sourceTraceHash: sha(
+      path.join(
+        root,
+        `promptfoo-${String(s.executionIndex).padStart(4, '0')}/trace.json`,
+      ),
+    ),
+  }));
+  report.evaluations = samples.map((s, i) => ({
+    sampleId: s.sampleId,
+    dimensions: Object.fromEntries(
+      JUDGE_DIMENSIONS.map((d) => [
+        d,
+        {
+          scoreOutOfFive: (i % 5) + 1,
+          pass: (i % 5) + 1 >= 4,
+          reason: 'synthetic',
+        },
+      ]),
+    ),
+  }));
+  const labels = buildHumanLabelTemplate(report).map((label, i) => ({
+    ...label,
+    humanScores: Object.fromEntries(
+      JUDGE_DIMENSIONS.map((d) => [d, (i % 5) + 1]),
+    ),
+    annotationProvenance: {
+      method: 'manual_blind',
+      humanReviewedAll: true,
+      confirmationSource: 'synthetic_test_only',
+    },
+  }));
+  report.humanLabelBinding = {
+    confirmedLabelsHash: hash(labels),
+    sampleIdsHash: hash(labels.map((l) => l.sampleId).sort()),
+    sampleIds: labels.map((l) => l.sampleId),
+  };
+  for (const p of [
+    `${packet}/human-labels.jsonl`,
+    'judge/executions/judge-synthetic/human-labels.jsonl',
+  ])
+    fs.writeFileSync(
+      path.join(root, p),
+      labels.map((l) => JSON.stringify(l)).join('\n') + '\n',
+    );
+  saveReport();
+  expect(verifyCalibrationPreflightArtifacts(root, report).valid).toBe(true);
+  expect(calibrate(root).judgeEligibleForRanking).toBe(true);
+  expect(loadCompletedJudgeCalibration(root).eligibleForRanking).toBe(true);
+  const snapshot = fs.mkdtempSync(
+    path.join(os.tmpdir(), 'calibration-policy-'),
+  );
+  roots.push(snapshot);
+  const scripts = path.join(snapshot, 'benchmarks/scripts');
+  fs.mkdirSync(scripts, { recursive: true });
+  const repository = fileURLToPath(new URL('../', import.meta.url));
+  fs.symlinkSync(
+    path.join(repository, 'benchmarks/lib'),
+    path.join(snapshot, 'benchmarks/lib'),
+  );
+  fs.symlinkSync(
+    path.join(repository, 'node_modules'),
+    path.join(snapshot, 'node_modules'),
+  );
+  fs.copyFileSync(
+    path.join(repository, 'package.json'),
+    path.join(snapshot, 'package.json'),
+  );
+  const policyFile = path.join(repository, 'benchmarks/scripts/calibrate.ts');
+  const before = fs.readFileSync(policyFile, 'utf8');
+  expect(before).toContain('const enoughSamples = metric.ordinal.n >= 20;');
+  fs.writeFileSync(
+    path.join(scripts, 'calibrate.ts'),
+    before.replace(
+      'const enoughSamples = metric.ordinal.n >= 20;',
+      'const enoughSamples = metric.ordinal.n >= 21;',
+    ),
+  );
+  let loader = fs.readFileSync(
+    path.join(repository, 'benchmarks/scripts/report.ts'),
+    'utf8',
+  );
+  loader = loader.replace(
+    "from './judge.js'",
+    `from '${pathToFileURL(path.join(repository, 'benchmarks/scripts/judge.ts')).href}'`,
+  );
+  fs.writeFileSync(path.join(scripts, 'report.ts'), loader);
+  const next = await import(
+    pathToFileURL(path.join(scripts, 'calibrate.ts')).href
+  );
+  const nextReport = await import(
+    pathToFileURL(path.join(scripts, 'report.ts')).href
+  );
+  expect(
+    next.analyzeHumanLabels(report, labels, {}, hash([]), {
+      valid: true,
+      reasons: [],
+    }).judgeEligibleForRanking,
+  ).toBe(false);
+  expect(nextReport.loadCompletedJudgeCalibration(root)).toMatchObject({
+    status: 'evidence_valid',
+    eligibleForRanking: false,
+  });
+  expect(nextReport.loadCompletedJudgeCalibration(root).scores.size).toBe(20);
+  const recalibrated = next.calibrate(root);
+  expect(recalibrated.judgeEligibleForRanking).toBe(false);
+  const currentSummary = JSON.parse(
+    fs.readFileSync(path.join(root, recalibrated.report), 'utf8'),
+  );
+  expect(currentSummary.calibrationCodeHash).toBe(
+    next.currentCalibrationCodeHash(),
+  );
+  expect(
+    currentSummary.calibrationGate.perDimension.completeness,
+  ).toMatchObject({ passed: false, status: 'insufficient_valid_samples' });
+  expect(
+    nextReport.loadCompletedJudgeCalibration(root).eligibleForRanking,
+  ).toBe(false);
+  expect(fs.readFileSync(policyFile, 'utf8')).toBe(before);
 });

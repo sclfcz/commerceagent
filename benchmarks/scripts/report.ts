@@ -11,7 +11,10 @@ import { parse } from 'yaml';
 import { calculateCost } from '../lib/pricing.js';
 import { summarizeMetrics, type MetricAttempt } from '../lib/metrics.js';
 import { countHoldoutRuns } from '../lib/cases.js';
-import { verifyCalibrationPreflightArtifacts } from './calibrate.js';
+import {
+  verifyCalibrationPreflightArtifacts,
+  currentCalibrationCodeHash,
+} from './calibrate.js';
 import {
   evaluateLayeredQuality,
   loadDomainRubric,
@@ -167,6 +170,8 @@ export function loadCompletedJudgeCalibration(runDirectory: string) {
     return {
       status: 'evidence_valid' as const,
       eligibleForRanking:
+        calibrationSummary.calibrationCodeHash ===
+          currentCalibrationCodeHash() &&
         calibrationSummary.judgeEligibleForRanking === true &&
         calibrationSummary.calibratedScope?.judgeReportHash ===
           hash(judgeReport) &&
@@ -253,6 +258,7 @@ export function createBenchmarkReport(runDirectory: string) {
       businessPass:
         typeof row.businessPass === 'boolean' ? row.businessPass : null,
       routingAssessment: row.capabilityCoverage?.routingAssessment,
+      verifiedBoundaryAssessment: row.layeredQuality?.layers.OOC,
       actualStatus: row.actualStatus ?? null,
       judgeScores,
     });

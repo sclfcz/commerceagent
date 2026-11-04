@@ -74,6 +74,7 @@ async function savedAttempt(correction = false) {
     attempts: 1,
     businessPassedAttempts: 0,
     invalidRun: false,
+    reassessmentRevision: 'synthetic-reassessment-v1',
     measurementValidityGate: { passed: true },
     results: [row],
   });
@@ -109,6 +110,7 @@ async function savedAttempt(correction = false) {
   );
   const independent = {
     invalidRun: false,
+    reassessmentRevision: 'synthetic-reassessment-v1',
     measurementValidityGate: { passed: true },
     measurementValidAttempts: 1,
     businessPassedAttempts: 0,
@@ -144,7 +146,11 @@ async function savedAttempt(correction = false) {
     row,
     independent,
     sourceBytes,
-    evaluationIdentity: buildRegradeEvaluatorIdentity(test, reference),
+    evaluationIdentity: buildRegradeEvaluatorIdentity(
+      test,
+      reference,
+      independent.reassessmentRevision,
+    ),
   };
 }
 
