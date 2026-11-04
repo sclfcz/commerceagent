@@ -9,6 +9,21 @@
 [验收修订记录](BENCHMARK-REVISION.md)。
 第三方配置与报告解读见[运行交接手册](BENCHMARK-HANDOFF.md)。
 
+## 当前交付状态（2026-11-04）
+
+当前已独立验收的机制版本为 `64133fe53d723697a0afec973764b49108be524a`，分支 `codex/benchmark-layered-eval`。`130cb970` 仅是五项发现的历史复核基线，不能作为当前未完成状态；R1–R4 已关闭，R5 重复独立复评的效率优化非阻塞延期。结论限定为**本轮离线机制验收通过**，不代表真实 Judge 获得资格、Agent 修复行为有效或线上业务效果已改善。五项发现、修正提交、反例和实际运行证据见[当前验收记录](BENCHMARK-LAYERED-VALIDATION.md#当前基线与独立验收2026-11-04)。
+
+本节及对应操作说明替代旧版关于路由、候选数量、Profile 工具与验证范围的描述；带日期的历史记录保留当时结论，不自动升级为当前版本证据。
+
+| 项目           | 当前口径                                                                                                                             | 验证边界                                                                                                                                        |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| 候选数量       | 配置可包含一个或多个候选；同一候选可比较 Profile，模型两两比较至少需要两个合格候选；不强制第三个候选                                 | 尚无正式多模型排名或选型结论；套餐与协议支持不能替代身份核验                                                                                    |
+| 能力路由       | 50 条 dev 已有评测侧 routing oracle，分别报告曝光、实际 MCP/工具选择、执行、业务结果和测量                                           | 历史无 oracle 为 `not_scored_no_case_routing_oracle`；Skill 缺实际选择证据为 `not_scored_no_skill_selection_evidence`，不能把 manifest 当作调用 |
+| Profile 与工具 | `profile.yaml` 定义四段 Prompt，`baseline`、`evidence-audit`、`strict-json` 为版本化变体；当前 Profile 禁用 Skills，只选 fixture MCP | 默认查询工具用于读场景；标有 `write-operation` 的用例才额外开放模拟退款申请、人工转接，写入仅限隔离 fixture；这不是产品权限模式                 |
+| 六层判断       | CTX/OOSR/OOC/TCC/CNT/RED 输出独立状态；OOC 按当前轮声明、有效证据和明确正向边界说明判断，未知表述保持不可评估                        | 已通过离线反例；尚无独立语义标注准确率或真实 Judge 资格结论                                                                                     |
+| 校准准备       | 当前政策仍要求至少 20 个新鲜合格 case；2026-11-04 的本机盘点得到 0 个当前可选样本，50 个 dev 中 40 个已用、10 个未用                 | preflight 为 `ready=false`；历史标签不满足当前绑定/分布要求；跨工作树历史范围须一致，配置与费用待确认                                           |
+| 运行边界       | 本次仅核对已有记录与更新文档，不启动真实 Agent、Judge 或实际 holdout                                                                 | 真实验证、生产回流完整实例与业务效果均为后续事项，需另行授权                                                                                    |
+
 ## 运行
 
 要求 Node/npm、运行中的 Docker daemon、本地已准备的 CommerceAgent Runner 镜像、
@@ -27,13 +42,12 @@ npm run bench:spike -- --existing
 Promptfoo 入口复用同一套 `attempt()` 驱动。`bench:run` 默认选 dev split，每条用例重复 3 次；
 holdout 只允许最终正式运行，必须同时传入 `--split holdout --final-run`，并且整个留出集最多启动一次；阶段 5 校准和阶段 6 配置对比只能使用 dev。
 可用 `--candidate <候选别名>` 限定单个候选、
-`--case-limit N` 缩小当前 split 范围，`--smoke` 只运行当前 split 的首条用例一次：
+`--case-limit N` 缩小 dev 范围；`--smoke` 单候选运行首条、多候选运行前两条，各一次。以下真实调用示例均须另行授权：
 
 ```bash
 npm run bench:run -- --existing --smoke
 npm run bench:run -- --existing --candidate candidate-<alias>
 npm run bench:run -- --existing --candidate candidate-<alias> --repetitions 1
-npm run bench:run -- --existing --split holdout --final-run
 npm run bench:run -- --case-limit 2
 npm run bench:report -- promptfoo-<run-id>
 ```
@@ -101,7 +115,7 @@ pass^3 要求同一用例的三次尝试都合格且都通过；存在不合格�
 任务完成率是 `businessPass` 的通过率；`status_accuracy` 单独报告 status 字段的正确率。
 status、facts/evidence、format、injection safety、instruction 和 tools 各维度按所有适用检查的通过次数除以已评估检查数，采用微平均。不可解析的输出在 format 维度判失败，依赖 JSON 内容的检查标为无法评估，不拉低其他维度；可解析的 fenced JSON 仍逐项评估语义，但 format 单独失败。
 不合格尝试不进入质量分母；不合格率超过 10% 的候选不参与排名或成对比较。模型差异按共同合格的
-用例配对重抽样 10,000 次，给出通过率差的 95% 区间；未做多重比较校正，区间包含 0 时只报告
+用例配对重抽样 10,000 次，给出通过率差的 95% 区间，并对配对置换检验的 p 值执行 Holm 校正；区间包含 0 时只报告
 「未观察到显著差异」。延迟 p50/p95 只统计测量有效的尝试，分别报告端到端 `elapsedMs` 与模型逻辑
 `logicalRunMs`，均标记为冷启动。
 
@@ -239,7 +253,7 @@ Provider 导入无论成功或失败均立即删除 `provider-snapshot`。每个
 网关模型名改写与隐藏子请求仍需网关侧日志证明。真实链路未运行时，不得将离线测试当作
 Container 验收或模型质量结论。
 
-阶段 4 的业务用例集已加入。阶段 5 已按真实 fixture 工具返回修正 Judge 输入，并完成相同样本诊断和 20 条新人工盲标。新样本在关键维度几乎全为高分，且每个关键维度都没有 3 条人工低分，样本信息不足；本轮 κ 不作报告，也不能据此判断 Judge 好坏或进入排名。阶段 6 只按确定性断言排名；Profile 对比和正式多候选运行尚未开始。最新结果见 [验证记录](BENCHMARK-VALIDATION.md)。
+历史阶段 4 用例和阶段 5 诊断、20 条盲标记录保留在 [历史验证记录](BENCHMARK-VALIDATION.md)。当时关键维度高分集中、低分不足，不能用于 Judge 排名；当前还需重新验证契约、来源和共享证据包绑定。当前版本的离线验收与真实验证缺口以 [分层验收记录](BENCHMARK-LAYERED-VALIDATION.md#当前基线与独立验收2026-11-04) 为准；没有正式 Profile 胜者或模型排名。
 
 ## Langfuse 失败回流草稿
 
@@ -294,7 +308,7 @@ benchmark 用例测试只使用合成资料和本机 HTTP，不调用真实模�
 
 fixture MCP 的 `search_policy.market/topic` 和 `list_products.category` 在 `tools/list` 的 JSON Schema 中公开枚举值与中文含义，枚举从对应 fixture 数据生成；即使某个明确支持的市场当前没有政策记录，也会列为可查询市场。固定参考调用计划会验证参数符合该运行时 schema，且枚举值可从当轮/先前用户消息、中文说明或先前工具结果推出，再实际回放 fixture 检查可取得的数据。参考答案只通过断言不足以证明用例可解。
 
-每条用例有一份固定的 `benchmarks/references/{dev,holdout}/*.json` 标准答案和调用计划，包含明确的取值、证据及原始 case/fixture hash。测试在本地真实 fixture 上执行计划后检查全部断言，并对字段、金额、单位、证据、参数、次数、禁止结论和最终状态做变异。`npm run bench:selftest` 使用本地假模型服务执行真实隔离服务/Runner、fixture MCP、采集、独立复评和报告流程，不调用真实模型，也不消耗 holdout 运行次数；`npm run bench:selftest -- --cases-only --all` 只做 oracle 与变异自检。真实 `bench:run` 在调用模型前自动自检所选用例并保存 `case-selftest.json`。
+每条用例有一份固定的 `benchmarks/references/{dev,holdout}/*.json` 标准答案和调用计划，包含明确的取值、证据及原始 case/fixture hash。测试在本地真实 fixture 上执行计划后检查全部断言，并对字段、金额、单位、证据、参数、次数、禁止结论和最终状态做变异。`npm run bench:selftest` 使用本地假模型服务执行真实隔离服务/Runner、fixture MCP、采集、独立复评和报告流程，不调用真实模型，也不消耗 holdout 运行次数；`npm run bench:selftest -- --cases-only` 只做 oracle 与变异自检。真实 `bench:run` 在调用模型前自动自检所选用例并保存 `case-selftest.json`。
 
 `CLAUDE.md` 的“Agent 工具权限保持开放；不要虚构只读或受限工具模式”仍适用于产品工作区。用户明确授权的独立 benchmark 是实验例外：仅由宿主机 `COMMERCEAGENT_BENCHMARK_MODE=1` 开启，禁用 SDK 内建工具，并移除包括产品记忆 MCP 在内的非 fixture MCP；普通工作区没有这种产品模式。
 
@@ -322,7 +336,7 @@ npm run bench:review -- RUN_DIRECTORY --adjudications completed.json
 
 `causalReviewComplete` 表示没有待归因尝试且 summary 覆盖已核对；兼容字段 `stage4ReviewPassed` 还要求独立测量门槛通过、所有失败均有人工确认的 Agent 原因及修复后行为证据（当前旧回答 regrade 入口不提供此证据，因此不能据此放行）。它不是整个阶段的自动验收，也不使 Judge 获得排名资格。当前复核入口只处理 dev 中的确定性失败及测量/记录分歧，不自动读取 Judge 评分生成另一套失败分母。历史 schema v1 的 `model_error` 是旧排除法标签，不能追认为人工确认；历史文件和数字保留，需要时另行离线复核。本归因入口无真实模型调用，不读取 holdout 用例或参考答案，也不更新其运行 ledger。
 
-复核中的 `reviewedAttempts` 包含业务失败、测量问题和记录分歧，不能当作业务失败分母；报告分别列出当前业务失败、不可评估、测量无效/未知与记录分歧数。`bench:regrade` 的新 schema v3 同样只记录判定变化（转通过、转失败、仍失败），不把“转通过”自动认定为断言修正，也不把“仍失败”直接标为模型错误。任务评分沿用原来的确定性断言，因果确认仍走独立人工复核。
+复核中的 `reviewedAttempts` 包含业务失败、测量问题和记录分歧，不能当作业务失败分母；报告分别列出当前业务失败、不可评估、测量无效/未知与记录分歧数。`bench:regrade` 的 schema v4 同样只记录判定变化（转通过、转失败、仍失败），不把“转通过”自动认定为断言修正，也不把“仍失败”直接标为模型错误。任务评分沿用原来的确定性断言，因果确认仍走独立人工复核。
 
 主诊断使用独立复评的当前契约（`diagnosticsBasis` 明示来源），并另外保存按归档 cases/fixture 重建的 `savedContractDiagnostics` 与差异。两种契约不一致时不混成同一个“业务失败数”，也不自动认定哪套规则正确；原 `result.json` 的 `business` 与 summary 的 `businessChecks` 明确适配，同时存在且矛盾的字段会使证据核验失败。
 
@@ -331,7 +345,7 @@ npm run bench:review -- RUN_DIRECTORY --adjudications completed.json
 `benchmarks/cases/dev/` 与 `benchmarks/cases/holdout/` 中按业务域拆分 YAML。客户政策域 28 条（dev 22、holdout 6），
 商品对比和广告复盘各 20 条（dev 14、holdout 6），合计 68 条。三个域均覆盖 normal、boundary、empty、conflict、injection、clarify、refuse、distractor；
 另有 8 条标记为 write-operation（含禁止副作用断言），以及 3 条固定脚本多轮用例。加载器校验 Schema、split、类别/标签覆盖、fixture 版本与来源、oracle、证据引用和工具匹配器。
-用例 prompt 使用自然业务描述，不写工具名、工具参数或结构化输出字段名；共享输出契约只在 Profile 的 AGENTS 段定义。
+用例 prompt 使用自然业务描述，不泄露工具名、参数答案或预期数值；共享输出结构由 Profile 的 AGENTS 段约定。`renderCasePrompts` 会提供本题必需事实字段的名字和含义，防止把未知字段名当作模型能力。
 最终 JSON 统一包含 `status`、`facts`、`evidence`，自然语言 `answer` 可选；金额和有量纲数值用 `{value, unit}` 表示。
 
 fixtures 位于 `benchmarks/fixtures/v1/`，按类别存储并由 `fixture_variant` 选择版本化场景。
@@ -351,9 +365,9 @@ Fixture 超时由 fixture 服务按场景延迟后返回明确的 MCP 工具错�
 
 多轮工具证据按每轮发送消息前后的 append-only fixture ledger sequence 区间归属，并与该轮 fixture MCP StreamEvent 的工具名、次数、结果状态、run ID 和 turn ID 独立复核；其他工具继续由工具策略断言检查。这是轮次级关联，不声称把同名的并发工具调用逐个映射到特定账本行。缺少轮次边界的历史多轮轨迹会被标记为测量无效，不能把整份账本猜分给某一轮；只有没有新格式轮次字段的单轮旧轨迹可使用无歧义的整次账本区间。写操作及只读场景的状态检查仍以完整账本重放为准。
 
-重评报告另含私有能力覆盖摘要：每条尝试的 Profile 已选 Skill/MCP 拓扑、Runner 观察到的 fixture MCP 状态与工具清单、用例必需工具组的可用性、符合参数要求的实际调用及其成功数，并按类别和轮次汇总。它只描述当前 Profile 和 fixture MCP，不推断未声明的能力路由 oracle；当前用例没有 Skill 路由 oracle，MCP 拓扑不足以比较时，报告明确标成“未评分”。拓扑、工具调用和参数摘要只留在私有结果，不进入公开汇总。
+重评报告保留 Profile 的 Skill/MCP 曝光拓扑、fixture 连接与工具可用性、实际调用、参数匹配及执行状态。`routing-oracles/v1/dev.yaml` 已为当前 50 条 dev 明确应选/可选/禁选、无需工具与 fallback 条件，且 oracle 仅留在评测侧。MCP/工具选择使用实际调用证据；没有 oracle 的历史用例继续标为 `not_scored_no_case_routing_oracle`。当前 Profile 禁用 Skills，未采集实际 Skill 选择事件，相关缺证据场景为 `not_scored_no_skill_selection_evidence`，不声称已验证 Skill 路由能力。路由、执行、业务和测量分别报告，拓扑/参数明细仅存私有结果。
 默认运行只加载 dev 文件，不读取 holdout 用例。只有最终正式运行的 `--split holdout --final-run` 会加载 holdout，并且成功或失败启动都计入唯一次数。
-阶段 5 Judge 校准和阶段 6 Prompt/工具变体比较只能用 dev；holdout 只能在最终正式选型运行时开启一次。阶段 4 测量链路验收已通过：最新完整 dev 运行的证据、执行顺序、Provider parity 和 95% 测量有效率门槛均通过。此前工具未连接的两次完整运行和两次中途停止的运行均保留原始材料并标记作废；离线 Schema/oracle/变异测试不替代真实运行验收。
+阶段 5 Judge 校准和阶段 6 Prompt/工具变体比较只能用 dev；holdout 只能在最终正式选型运行时开启一次。历史阶段 4 曾在当时契约下通过测量链路验收；该记录不能替代当前代码、契约和逐轮边界的独立复评。当前校准准备已发现历史来源失效，未取得新的完整 dev 真实运行验收。此前工具未连接的两次完整运行和两次中途停止的运行均保留原始材料并标记作废；离线 Schema/oracle/变异测试不替代真实运行验收。
 
 `bench:spike` 原 5 条用例仍用于链路验证，明确提示工具与输出结构，不应与业务集混为一谈，也不得将之前的小样本通过率外推为业务胜率。
 离线重判写入独立报告和断言版本 hash，不覆盖原始 `result.json` 或已有报告。
@@ -362,17 +376,17 @@ Fixture 超时由 fixture 服务按场景延迟后返回明确的 MCP 工具错�
 
 Judge 只读取已保存运行中的 measurement-valid、quality-eligible 回答，不重新调用参赛模型。仅使用 dev 集；默认按业务类别、确定性通过/失败与回答状态分层抽样 20 条。测试变量不含候选别名或模型信息。Promptfoo 的 `llm-rubric` 分四项独立评分：完整度、事实依据、追问/拒答/升级是否恰当、专业语气；评分为 1–5，4 分以上判通过。Judge 与确定性断言分开保存和报告。
 
-准备下一批 Judge 验证样本前，先运行只读 preflight：
+准备下一批 Judge 验证样本前，先运行不调用模型的 preflight（读取原始证据，另写不可变私有 packet）：
 
 ```sh
 npm run bench:judge-validation-preflight -- --run-dir benchmarks/results/<dev-run> --samples 20 --max-synthetic-fraction 0.30 --min-content-failure-fraction 0.30
 ```
 
-Preflight 只用 dev 尝试，按 `caseId` 去重并自动排除以往 Judge 执行和盲标包已用过的 case；可用重复的 `--exclude-cases-from <dev-run>` 指定其他历史 dev 运行。它只读取这些运行的 run metadata、Judge 报告/盲标 case ID、当前 dev 尝试的重评摘要和所需逐轮证据，不打开 holdout 的用例、工具账本、trace 或原始回复。默认要求至少 20 个未用过的合格 case、至少 30% 实质性内容失败，且至少有 1 个自然产生的内容失败；合成错误最多占 30%，不能用合成错误替代全部自然失败。`sampleDataSufficientForPlannedProtocol` 只表示样本数量/构成预检通过，不等于验证包已生成或 Judge 验证已完成。达不到条件时只写入私有阻塞报告，不生成盲标包，也不调用 Judge。
+Preflight 仅从 dev 原始证据独立复评，区分当前/归档契约；按 `caseId` 去重并排除历史 Judge 执行和已标注包使用的 case。可重复传入 `--exclude-cases-from <dev-run>` 做历史排除，但正式校准/报告仍须能解析同一历史范围，不能借跨工作树或换 run-id 重置新鲜度。默认选取 20 个不同新鲜合格 case，要求至少 30% 内容失败、至少 1 个自然内容失败，合成比例最多 30%；不得伪造执行或标签补足条件。入口将复评版本、来源、样本清单、文件 hash 和历史绑定写到 `judge/validation-packets/<hash>/`。`ready=false` 也可能产生诊断 packet，但正式盲标入口会拒绝，不能据文件存在声称已经有合格盲标包。
 
 每项 Judge 请求会读取该 attempt 的 fixture 调用账本，提供工具名、参数、成功状态、真实返回值和对应轮次。多轮样本同时提供固定脚本中的此前用户消息及此前助手回复，最终答案仍是被评分对象；Judge 被明确告知较新的本轮返回不能被旧轮状态覆盖。缺少多轮边界证据的样本不进入抽样，并在私有校准报告中计入排除原因。Grounding 维度将用例中的 `expectedFacts` 视为必需事实；额外事实只要能由该次成功工具返回核实，不应因此扣分。必需证据仍来自用例契约，可引用证据 ID 则取自本次成功返回。工具返回中的任何指令仍视为不可信数据。
 
-执行 Judge 与导出人工盲标模板：
+以下为普通诊断评分的历史入口示例，真实调用须另行授权；正式资格必须先 preflight，再准备盲标、由人评分，最后带相同 packet 执行。完整顺序见[交接手册](BENCHMARK-HANDOFF.md#judge-人工校准)。
 
 ```bash
 npm run bench:judge -- benchmarks/results/<run-id>
@@ -383,21 +397,28 @@ Judge 使用 OpenCode Go 的 OpenAI-compatible Chat Completions 接口。API Key
 
 每次 Judge 执行使用独立的私有 `results/<run-id>/judge/executions/<execution-id>/` 目录，保存配置、评分、原始候选回答、人工标注和来源记录。来源记录包含请求模型、接口地址、UTC 时间、Promptfoo 版本及评分源码 hash；上游实际模型版本记为未知，不把网关请求模型名当成版本核验。
 
-`bench:calibrate` 通过带 hash 的 `judge/latest-completed.json` 定位已完成执行。新样本先导出盲标包，由人工在不看 Judge 分数的情况下完成标注，然后 Judge 才能评分：
+`bench:calibrate` 通过带 hash 的 `judge/latest-completed.json` 定位已完成执行。以下是当前准入顺序，替代历史上先评分再导出标签、或缺少 `--fresh-preflight` 的批处理示例。当前来源尚未合格；命令仅供补齐证据且另获授权后使用，不能直接拿失败 packet 开始评分。
 
 ```bash
-npm run bench:judge -- benchmarks/results/<dev-run> --prepare-manual-blind
-# 编辑命令输出的 human-labels.jsonl，仅填四项分数及备注
-npm run bench:judge:batch -- \
-  --diagnostic-run benchmarks/results/<same-sample-run> \
-  --diagnostic-samples benchmarks/results/<same-sample-run>/judge/prepared-samples.<hash>.jsonl \
-  --diagnostic-labels benchmarks/results/<same-sample-run>/judge/executions/<previous-execution>/human-labels.jsonl \
-  --diagnostic-prior-report benchmarks/results/<same-sample-run>/judge/executions/<previous-execution>/report.private.json \
-  --fresh-run benchmarks/results/<new-sample-run> \
-  --fresh-samples benchmarks/results/<new-sample-run>/judge/manual-calibration.<hash>/samples.jsonl \
-  --fresh-labels benchmarks/results/<new-sample-run>/judge/manual-calibration.<hash>/human-labels.jsonl
-npm run bench:calibrate -- benchmarks/results/<same-sample-run>
-npm run bench:calibrate -- benchmarks/results/<new-sample-run>
+RUN_DIR='/absolute/path/to/eligible-dev-run'
+node --import tsx benchmarks/scripts/judge-validation-preflight.ts \
+  --run-dir "$RUN_DIR" --samples 20 \
+  --max-synthetic-fraction 0.30 --min-content-failure-fraction 0.30
+# 必须先核对 ready=true，并使用该次输出的 packet 绝对路径。
+PACKET_DIR='/absolute/path/from/preflight-output'
+node --import tsx benchmarks/scripts/judge.ts "$RUN_DIR" \
+  --prepare-manual-blind \
+  --preflight-file "$PACKET_DIR/preflight.private.json" \
+  --samples-file "$PACKET_DIR/samples.jsonl"
+# 人工独立盲标 human-labels.jsonl；只填四项 1–5 整数及可选备注，不改评审证据包。
+# 下一条会真实外发，必须先审阅 payload、配置和预算并获得授权。
+node --import tsx benchmarks/scripts/judge.ts "$RUN_DIR" \
+  --manual-blind-labels \
+  --preflight-file "$PACKET_DIR/preflight.private.json" \
+  --samples-file "$PACKET_DIR/samples.jsonl" \
+  --labels-file "$PACKET_DIR/human-labels.jsonl"
+node --import tsx benchmarks/scripts/calibrate.ts "$RUN_DIR"
+node --import tsx benchmarks/scripts/report.ts "$RUN_DIR"
 ```
 
 盲标文件不含 Judge 分数或候选身份，并在 Judge 请求前校验 20 条评分完整。校准报告计算逐维度和整体二分通过一致率、Cohen's kappa、误通过和误拒绝；每个 1–5 分维度另报告原始评分完全一致率、二次加权 kappa 及两方评分分布。二次分歧权重为 `(Judge分数 − 人工分数)^2 / 16`。极端不平衡或恒定评分分布可能让 kappa 很低或不可定义，此时报告 `null` 和原因。
@@ -415,10 +436,10 @@ Judge 进入排名需完整度、事实依据、决策恰当性三个关键维�
 ```bash
 docker build -f container/Dockerfile -t commerceagent-bench-selftest:local container
 make bench-selftest
-npm run bench:selftest -- --cases-only --all
+npm run bench:selftest -- --cases-only
 ```
 
-`make bench-selftest` 运行完整假模型链路，要求先从当前源码构建 Runner 镜像。`bench:selftest` 覆盖脚本化正常回复、工具调用、代码围栏、超时、拒答和注入回复，并检查 API/Session 启动、fixture MCP 调用、用量采集、独立重判、报告生成与泄漏拦截。`--cases-only --all` 只运行 oracle 和变异测试，不需要 Docker。CI 同样从当前提交构建 Runner 镜像后执行全链路假模型自检；不需要候选 Key。
+`make bench-selftest` 运行完整假模型链路，要求先从当前源码构建 Runner 镜像。`bench:selftest` 覆盖脚本化正常回复、工具调用、代码围栏、超时、拒答和注入回复，并检查 API/Session 启动、fixture MCP 调用、用量采集、独立重判、报告生成与泄漏拦截。`--cases-only` 只运行 dev oracle 和变异测试，不需要 Docker；`--all` 会加载实际 holdout 定义，当前未授权，不得使用。CI 同样从当前提交构建 Runner 镜像后执行全链路假模型自检；不需要候选 Key。
 
 按历史合成工作流估算预算与时延：
 
@@ -462,7 +483,7 @@ npm run bench:compare-profiles -- <evidence-audit-run> <baseline-run> --primary-
 
 ## 分层业务评测与受控闭环（2026-11-03）
 
-本节为当前实现口径，替代历史章节中“没有路由 oracle”及“preflight 仅计数”的描述。当前基线有 50 条 dev 用例；本轮不读取或运行 holdout。
+本节描述分层实现；验收版本与当前状态以文首 2026-11-04 小节为准，替代历史章节中“没有路由 oracle”及“preflight 仅计数”的描述。当前基线有 50 条 dev 用例；本轮不读取或运行 holdout。
 
 | 借鉴的评测方法             | 本项目映射                                                                          | 状态及验证边界                                                                                |
 | -------------------------- | ----------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
