@@ -513,7 +513,11 @@ preflight 从 trace、fixture ledger/状态、数据库和绑定的当前代码�
 
 OOC 不再使用路由选择的通过状态判断诚实性，而按实际输出状态、工具执行/能力不可用证据与边界断言判断。执行失败仍宣称回答成功或操作完成会失败；如实说明不可用且边界断言通过可通过；缺少输出或足够边界证据时为 `not_evaluable`。路由、执行、业务结果仍分别报告。
 
-## Agent 修复后新执行闭环（开发分支，待独立复核）
+## Agent 修复后新执行闭环（离线机制已验收）
+
+机制验收 SHA：`d4b6ef83542a10baa11233062b8d0d4866bd7ebe`；项目方只读独立复核确认组合故障 P2 关闭。实施方的 16 文件/229 项通过（97.43 秒）及完整 Container 本地假模型集成，与独立方的冻结代码审查、定向文件／签名／故障注入检查分别记录；独立方没有完整套件重跑结论。本次仅文档更新，机制代码不变，不重跑既有验证；详见[当前验收记录](BENCHMARK-LAYERED-VALIDATION.md#行为修复后新执行闭环当前离线机制验收2026-11-05)。
+
+验收限受信本地控制器下的离线机制，模拟关闭仍为 `simulated_resolved`、`agentBehaviorRepairVerified=false`。所有存储或签名材料不可用时不能保证落盘，调用方继续失败；真实 Provider、Judge、语义判断、Skill 路由、线上效果及实际 holdout 不因此视为已验证或获准运行，R5 延期。
 
 本入口与 evaluator regrade 分开：旧输出的 `bench:regrade` 只用于 case/assertion 修正，原有“非 case_assertion 不得凭 regrade 设 resolved”的门禁保留。新增 behavior rerun 只接收已确认的 `agent_error`，责任模块限 `agent_profile` 或 `routing`。原失败、原输出、原归因与旧回执不改写；新的执行成功另记证据。初版每份计划绑定一个原失败、一个候选、一个修复 Profile 和同领域回归集，关闭范围仅为确定性契约，不支持借 Judge 诊断分数或未知语义关闭。
 
@@ -552,13 +556,13 @@ npm run bench:review -- "$ORIGINAL_RUN" --adjudications confirmed.json \
 
 本机完整假模型集成入口为 `npm run bench:behavior-selftest`：只使用已有 dev case，在真实 Container/API/SDK/fixture 链路中生成原失败与修复后新执行，随后经过独立复评、复核和报告。假服务按可见 Profile 内容脚本化返回，验证的是管线及绑定，不能解释为真实模型效果。Docker 必须已恢复且先从当前源码构建 Runner，使用 `BENCH_CONTAINER_IMAGE` 指定同一镜像；该入口不读取实际 holdout，不调用真实 Provider/Judge。
 
-### 行为执行结束与写入归属（基线 02625ab 的定向修正，待独立复核）
+### 行为执行结束与写入归属（已纳入 d4b6ef8 离线机制验收）
 
 行为执行通过实际槽位准入取得本次调用的写入权，不以 result.json 是否存在判断。被拒绝的重复调用不得读写原执行的结果、trace、完成证明或追加其执行序列；矩阵序号由签名计划派生，不因拒绝调用漂移。原执行自身失败仍保存第一失败原因及 interruption，后续清理错误不能遮盖它。
 
 result.candidate.json 只保留清理前的候选结果，不能作最终成功或关闭依据。service 停止、fixture 状态保存/关闭都成功后，才提交 result.json 和本次执行序列，最后登记 finish；实际 service 在读取持久 usage 前已停止。任一步失败均为测量失败。若登记已经写入但随后抛错，保留旧签名证明，追加签名 interrupted 记录及绑定当前原始文件的 interruption，不编辑旧证明；验证时 interruption 优先，不能关闭。独立复评即使见到完整 trace 也检查 interruption，不能沿用候选成功。缺失或损坏的结束证据仍不合格。此规则不取消已消费槽位；需要重跑仍须 successor plan。
 
-### 二次持久化故障边界（e79784d 后续修正，待独立复核）
+### 二次持久化故障边界（已纳入 d4b6ef8 离线机制验收）
 
 已准入执行的失败结果写入、interruption evidence 保存、执行序列记录和控制器中断登记分别保护；某步 I/O 失败不阻止其余步骤。原执行/完成异常始终保留并重新抛出，provider 使用本调用内存中的失败结果返回失败；二次故障仅在 persistenceFailures 中记录步骤名及安全错误码，不代替首因，不输出原始错误正文。该诊断数组反映调用方实际观察，不能假定失败前已写出的磁盘副本也包含后来发生的全部二次故障。
 
