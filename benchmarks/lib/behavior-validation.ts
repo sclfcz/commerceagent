@@ -21,6 +21,9 @@ import {
   shaFile,
   signedRecord,
   verifySigned,
+  behaviorSlotFile,
+  behaviorSlotId,
+  verifiedBehaviorLaunch,
 } from './behavior-execution.js';
 
 function distinctIdentity(identity: Record<string, any>) {
@@ -45,6 +48,7 @@ export async function validateBehaviorPlan(
   const reasons: string[] = [];
   let evidence: Record<string, unknown> | null = null;
   let eligible = false;
+  const persistedClosures: Record<string, any>[] = [];
   try {
     if (behaviorPlanSuperseded(planFile))
       throw new Error('behavior_plan_superseded');
@@ -60,6 +64,7 @@ export async function validateBehaviorPlan(
         closed.planHash !== plan.planHash
       )
         throw new Error('behavior_closure_replaced');
+      persistedClosures.push(closed);
     }
     if (
       plan.policyRevision !==
@@ -86,6 +91,7 @@ export async function validateBehaviorPlan(
     const { reviewFailures } = await import('./failure-review.js');
     const attribution = await reviewFailures(original.directory, {
       adjudicationsFile: plan.original.adjudicationsFile,
+      includeBehaviorRepairs: false,
     });
     const issue = attribution.report.reviews.find(
       (row) => row.executionIndex === plan.original.executionIndex,
@@ -106,6 +112,7 @@ export async function validateBehaviorPlan(
     );
     if (launch.planHash !== plan.planHash || launch.source !== plan.source)
       throw new Error('behavior_launch_plan_mismatch');
+    verifiedBehaviorLaunch(launch.runDirectory, plan.comparability.image);
     const run = readBehaviorRun(launch.runDirectory, plan.source);
     if (
       run.preflight.imageHash !== plan.comparability.image ||
@@ -166,6 +173,18 @@ export async function validateBehaviorPlan(
       .filter((name) => /^promptfoo-\d+$/.test(name));
     if (attempts.length !== expected.length)
       throw new Error('behavior_unlisted_attempts');
+    const slotDirectory = path.join(launch.controllerDirectory, 'slots');
+    if (!fs.existsSync(slotDirectory))
+      throw new Error('behavior_slot_registry_missing');
+    const slotFiles = fs.readdirSync(slotDirectory).sort();
+    const expectedSlots = launch.matrix
+      .flatMap((row: any) => [
+        `${behaviorSlotId(launch as any, row.caseId, row.repetition)}.start.json`,
+        `${behaviorSlotId(launch as any, row.caseId, row.repetition)}.finish.json`,
+      ])
+      .sort();
+    if (hash(slotFiles) !== hash(expectedSlots))
+      throw new Error('behavior_slot_registry_incomplete');
     const seen = new Set<string>(
       plan.original.snapshot.identities.flatMap(distinctIdentity),
     );
@@ -184,6 +203,27 @@ export async function validateBehaviorPlan(
         path.join(directory, 'behavior-finish.json'),
         plan.publicKey,
       );
+      const controllerStart = verifySigned(
+        behaviorSlotFile(launch as any, row.caseId, row.repetition, 'start'),
+        plan.publicKey,
+      );
+      const controllerFinish = verifySigned(
+        behaviorSlotFile(launch as any, row.caseId, row.repetition, 'finish'),
+        plan.publicKey,
+      );
+      if (
+        hash(controllerStart) !== hash(start) ||
+        hash(controllerFinish) !== hash(finish) ||
+        start.slotId !==
+          behaviorSlotId(launch as any, row.caseId, row.repetition)
+      )
+        throw new Error('behavior_slot_evidence_mismatch');
+      if (
+        start.actualImage !== launch.image ||
+        finish.actualImage !== plan.comparability.image
+      )
+        throw new Error('behavior_actual_image_mismatch');
+
       if (
         start.planHash !== plan.planHash ||
         start.launchNonce !== launch.nonce ||
@@ -220,6 +260,7 @@ export async function validateBehaviorPlan(
       }
       const saved = readReviewArtifact(directory, 'result.json').data;
       if (
+        saved?.executionImage !== launch.image ||
         saved?.runtimeSourceHash !== plan.comparability.runtimeSourceHash ||
         saved?.profileContentHash !== plan.repair.profileHash ||
         saved?.profileDefinitionHash !== plan.repair.profileDefinitionHash
@@ -291,61 +332,128 @@ export async function validateBehaviorPlan(
   }
   let manualVerified = false;
   let reviewHash: string | null = null;
-  if (humanReviewFile && eligible) {
+  if (eligible) {
     try {
-      const review = readJson(
-        safeArtifactPath(plan.original.directory, humanReviewFile),
+      const bound = persistedClosures.filter(
+        (closed) => closed.validationHash === report.validationHash,
       );
-      if (
-        review.closureScope !== 'deterministic_contract_only' ||
-        review.requiresSemanticJudgment !== false ||
-        review.planHash !== plan.planHash ||
-        review.validationHash !== report.validationHash ||
-        !review.reviewer?.trim() ||
-        !review.rationale?.trim() ||
-        !Array.isArray(review.evidence) ||
-        !review.evidence.length
-      )
-        throw new Error('behavior_manual_review_unbound');
-      const citations = review.evidence.map((citation: any) => ({
-        citation,
-        resolved: verifyCitation(plan.original.directory, citation),
-      }));
-      if (
-        !citations.some(
-          ({ citation, resolved }: any) =>
-            citation.artifact ===
-              path.relative(plan.original.directory, file) &&
-            resolved.document.validationHash === report.validationHash,
+      if (bound.length > 1) throw new Error('behavior_manual_review_conflict');
+      const previous = bound[0];
+      if (!humanReviewFile && previous) {
+        const reference = previous.manualReview;
+        if (
+          !reference ||
+          reference.validationHash !== report.validationHash ||
+          reference.reviewHash !== previous.reviewHash
         )
-      )
-        throw new Error('behavior_manual_evidence_required');
-      reviewHash = shaFile(
-        safeArtifactPath(plan.original.directory, humanReviewFile),
-      );
-      const closure = {
-        schemaVersion: 1,
-        planHash: plan.planHash,
-        validationHash: report.validationHash,
-        reviewHash,
-        source: plan.source,
-        closureScope: 'deterministic_contract_only',
-        semanticJudgmentVerified: false,
-        resolution:
-          plan.source === 'real_provider' ? 'resolved' : 'simulated_resolved',
-        agentBehaviorRepairVerified: plan.source === 'real_provider',
-      };
-      signedRecord(
-        path.join(keyDirectory, `closure.${hash(closure)}.json`),
-        closure,
-        keyDirectory,
-      );
-      manualVerified = true;
+          throw new Error('behavior_manual_review_reference_missing');
+        const snapshotFile = safeArtifactPath(
+          plan.original.directory,
+          reference.snapshotFile,
+        );
+        if (!fs.existsSync(snapshotFile))
+          throw new Error('behavior_manual_snapshot_missing');
+        if (shaFile(snapshotFile) !== reference.snapshotHash)
+          throw new Error('behavior_manual_snapshot_replaced');
+        const snapshot = readJson(snapshotFile);
+        if (
+          snapshot.planHash !== plan.planHash ||
+          snapshot.validationHash !== report.validationHash ||
+          snapshot.reviewFile !== reference.reviewFile ||
+          snapshot.reviewHash !== reference.reviewHash ||
+          hash(snapshot.review) !== reference.reviewContentHash
+        )
+          throw new Error('behavior_manual_snapshot_unbound');
+        humanReviewFile = reference.reviewFile;
+      }
+      if (!humanReviewFile) {
+        if (persistedClosures.length)
+          throw new Error('behavior_manual_validation_stale');
+      } else {
+        const absolute = safeArtifactPath(
+          plan.original.directory,
+          humanReviewFile,
+        );
+        if (!fs.existsSync(absolute))
+          throw new Error('behavior_manual_review_missing');
+        reviewHash = shaFile(absolute);
+        if (
+          previous &&
+          (previous.manualReview?.reviewFile !== humanReviewFile ||
+            previous.reviewHash !== reviewHash)
+        )
+          throw new Error('behavior_manual_review_replaced');
+        const review = readJson(absolute);
+        if (
+          review.closureScope !== 'deterministic_contract_only' ||
+          review.requiresSemanticJudgment !== false ||
+          review.planHash !== plan.planHash ||
+          review.validationHash !== report.validationHash ||
+          !review.reviewer?.trim() ||
+          !review.rationale?.trim() ||
+          !Array.isArray(review.evidence) ||
+          !review.evidence.length
+        )
+          throw new Error('behavior_manual_review_unbound');
+        const citations = review.evidence.map((citation: any) => ({
+          citation,
+          resolved: verifyCitation(plan.original.directory, citation),
+        }));
+        if (
+          !citations.some(
+            ({ citation, resolved }: any) =>
+              citation.artifact ===
+                path.relative(plan.original.directory, file) &&
+              resolved.document.validationHash === report.validationHash,
+          )
+        )
+          throw new Error('behavior_manual_evidence_required');
+        const snapshot = {
+          schemaVersion: 1,
+          planHash: plan.planHash,
+          validationHash: report.validationHash,
+          reviewFile: humanReviewFile,
+          reviewHash,
+          review,
+        };
+        const snapshotFile = path.join(
+          keyDirectory,
+          `manual-review.${hash(snapshot)}.json`,
+        );
+        immutableJson(snapshotFile, snapshot);
+        const manualReview = {
+          reviewFile: humanReviewFile,
+          reviewHash,
+          reviewContentHash: hash(review),
+          validationHash: report.validationHash,
+          snapshotFile: path.relative(plan.original.directory, snapshotFile),
+          snapshotHash: shaFile(snapshotFile),
+        };
+        const closure = {
+          schemaVersion: 1,
+          planHash: plan.planHash,
+          validationHash: report.validationHash,
+          reviewHash,
+          manualReview,
+          source: plan.source,
+          closureScope: 'deterministic_contract_only',
+          semanticJudgmentVerified: false,
+          resolution:
+            plan.source === 'real_provider' ? 'resolved' : 'simulated_resolved',
+          agentBehaviorRepairVerified: plan.source === 'real_provider',
+        };
+        signedRecord(
+          path.join(keyDirectory, `closure.${hash(closure)}.json`),
+          closure,
+          keyDirectory,
+        );
+        manualVerified = true;
+      }
     } catch (error) {
       reasons.push(
         error instanceof Error && /^[a-z_]+$/.test(error.message)
           ? error.message
-          : 'behavior_manual_review_invalid',
+          : 'behavior_manual_review_missing_or_invalid',
       );
     }
   }
@@ -462,6 +570,7 @@ export async function behaviorRepairStatus(
         await import('./failure-review.js')
       ).reviewFailures(originalRun, {
         adjudicationsFile: leaves[0].plan.original.adjudicationsFile,
+        includeBehaviorRepairs: false,
       })
     : null;
   const covered =

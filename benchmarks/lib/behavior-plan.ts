@@ -22,6 +22,10 @@ import {
   shaFile,
   signedRecord,
   type BehaviorLaunch,
+  behaviorControllerDirectory,
+  behaviorControllerPlanDirectory,
+  behaviorRunIndexFile,
+  behaviorRunRegistered,
 } from './behavior-execution.js';
 import { runtimeSourceHash } from './attempt.js';
 const repository = fileURLToPath(new URL('../../', import.meta.url));
@@ -53,6 +57,7 @@ export async function prepareBehaviorPlan(input: BehaviorPlanInput) {
   const { reviewFailures } = await import('./failure-review.js');
   const review = await reviewFailures(original.directory, {
     adjudicationsFile: input.adjudicationsFile,
+    includeBehaviorRepairs: false,
   });
   const issue = review.report.reviews.find(
     (row) => row.executionIndex === input.executionIndex,
@@ -275,6 +280,14 @@ export function startBehaviorExecution(input: {
   image: string;
 }): BehaviorLaunch {
   const { plan, keyDirectory } = readBehaviorPlan(input.planFile);
+  const enrollmentFile = path.join(
+    behaviorControllerPlanDirectory(plan.planHash),
+    'launch.json',
+  );
+  if (fs.existsSync(enrollmentFile))
+    throw new Error('behavior_plan_already_executed');
+  if (behaviorRunRegistered(input.runDirectory))
+    throw new Error('behavior_run_already_registered');
   if (behaviorPlanSuperseded(input.planFile))
     throw new Error('behavior_plan_superseded');
   const actualProfile = loadProfileVariant(plan.repair.profileVariant);
@@ -323,9 +336,16 @@ export function startBehaviorExecution(input: {
     throw new Error('behavior_execution_already_started');
   if (fs.existsSync(path.join(keyDirectory, 'launch.json')))
     throw new Error('behavior_plan_already_executed');
+  const launchNonce = randomUUID();
   const launch: BehaviorLaunch = {
     planHash: plan.planHash,
-    nonce: randomUUID(),
+    planFile: path.resolve(input.planFile),
+    image: input.image,
+    nonce: launchNonce,
+    controllerDirectory: behaviorControllerDirectory(
+      plan.planHash,
+      launchNonce,
+    ),
     runDirectory: fs.realpathSync(input.runDirectory),
     keyDirectory,
     publicKey: plan.publicKey,
@@ -340,15 +360,14 @@ export function startBehaviorExecution(input: {
       })),
     ).flat(),
   };
+  signedRecord(behaviorRunIndexFile(input.runDirectory), launch, keyDirectory);
+  signedRecord(enrollmentFile, launch, keyDirectory);
+  signedRecord(path.join(keyDirectory, 'launch.json'), launch, keyDirectory);
   signedRecord(
-    path.join(keyDirectory, 'launch.json'),
-    { ...launch, planFile: path.resolve(input.planFile), image: input.image },
+    path.join(launch.controllerDirectory, 'launch.json'),
+    launch,
     keyDirectory,
   );
-  immutableJson(path.join(input.runDirectory, 'behavior-launch.json'), {
-    ...launch,
-    planFile: path.resolve(input.planFile),
-    image: input.image,
-  });
+  immutableJson(path.join(input.runDirectory, 'behavior-launch.json'), launch);
   return launch;
 }

@@ -1,4 +1,8 @@
 import fs from 'node:fs';
+import {
+  verifiedBehaviorLaunch,
+  behaviorRunRegistered,
+} from '../lib/behavior-execution.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
@@ -156,6 +160,14 @@ async function getState(): Promise<CandidateRunState> {
         !/^[a-f0-9]{64}$/.test(expectedRuntimeSourceHash)
       )
         throw new Error('runtime_identity_missing');
+      const registered =
+        behaviorRunRegistered(runDirectory) ||
+        runMetadata.behaviorRepair !== undefined;
+      if (
+        registered &&
+        !fs.existsSync(path.join(runDirectory, 'behavior-launch.json'))
+      )
+        throw new Error('behavior_launch_missing');
       return {
         candidates,
         cases,
@@ -166,11 +178,9 @@ async function getState(): Promise<CandidateRunState> {
           expectedRuntimeSourceHash,
           ...(fs.existsSync(path.join(runDirectory, 'behavior-launch.json'))
             ? {
-                behaviorLaunch: JSON.parse(
-                  fs.readFileSync(
-                    path.join(runDirectory, 'behavior-launch.json'),
-                    'utf8',
-                  ),
+                behaviorLaunch: verifiedBehaviorLaunch(
+                  runDirectory,
+                  pinnedImage,
                 ),
               }
             : {}),
@@ -353,7 +363,12 @@ export default class CommerceAgentProvider implements ApiProvider {
             : [],
           diagnosticCode: safeDiagnosticCode(error),
         };
-        privateJson(path.join(attemptDirectory, 'result.json'), result);
+        // A rejected repeated entry must never overwrite the original attempt.
+        if (
+          !run.context.behaviorLaunch ||
+          !fs.existsSync(path.join(attemptDirectory, 'result.json'))
+        )
+          privateJson(path.join(attemptDirectory, 'result.json'), result);
       }
     }
 

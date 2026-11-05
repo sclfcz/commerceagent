@@ -517,9 +517,9 @@ OOC 不再使用路由选择的通过状态判断诚实性，而按实际输出�
 
 本入口与 evaluator regrade 分开：旧输出的 `bench:regrade` 只用于 case/assertion 修正，原有“非 case_assertion 不得凭 regrade 设 resolved”的门禁保留。新增 behavior rerun 只接收已确认的 `agent_error`，责任模块限 `agent_profile` 或 `routing`。原失败、原输出、原归因与旧回执不改写；新的执行成功另记证据。初版每份计划绑定一个原失败、一个候选、一个修复 Profile 和同领域回归集，关闭范围仅为确定性契约，不支持借 Judge 诊断分数或未知语义关闭。
 
-计划在执行前保存到原 dev run 的 `behavior-repairs/<id>/plan.json`，绑定原始证据/归因、修复版本和包含 Profile 定义的 Git 提交、候选、Runner image、Host/Runner 源码、case/fixture/评测器/领域 Rubric、目标与回归 case、选择理由和固定重复次数。Agent Profile 修复仅允许四段 Prompt 变化；routing 可声明工作流/工具提示或 Skill/MCP 策略变化，不允许顺便改推理等其他策略。签名执行记录的私钥仅保存在这个私有目录，不能公开、提交或挂给 Runner。该记录用于可信本机执行控制器的完整性校验，不是对恶意宿主机操作者的远程证明。
+计划在执行前保存到原 dev run 的 `behavior-repairs/<id>/plan.json`，绑定原始证据/归因、修复版本和包含 Profile 定义的 Git 提交、候选、Runner image、Host/Runner 源码、case/fixture/评测器/领域 Rubric、目标与回归 case、选择理由和固定重复次数。Agent Profile 修复仅允许四段 Prompt 变化；routing 可声明工作流/工具提示或 Skill/MCP 策略变化，不允许顺便改推理等其他策略。签名执行记录的私钥仅保存在这个私有目录，不能公开、提交或挂给 Runner。计划/launch 的持久登记、按 run 身份的索引及槽位记录另存于当前部署的 `data/benchmark-behavior-controller/`，与可清理的 run/attempt 输出分离；部署和归档时应持久保存这些公开签名记录及路径绑定，不复制私钥。该记录用于可信本机执行控制器的完整性校验，不是对恶意宿主机操作者的远程证明。
 
-每份计划只能启动一次完整矩阵。现有 `run-promptfoo → attempt` 在发送消息前登记每次执行，停止自有服务与 fixture 后绑定原始证据。验证会重新读取数据库、逐轮证据、fresh-state、执行清单和实际 Profile 配置；新文件名、run ID、时间戳或不同回答均不足以证明新执行。相同回答也不会被单凭内容 hash 拒绝。所有规定重复、目标及相关回归都必须测量有效且业务/适用安全约束通过；真实来源还须通过既有身份/质量门槛。
+每份计划只能启动一次完整矩阵。现有 `run-promptfoo → attempt` 在任何服务启动前校验签名 launch/实际镜像并原子消费槽位，停止自有服务与 fixture 后绑定原始证据。槽位由 plan、launch、case、repetition 和 attempt 身份唯一绑定，以独占创建和落盘保留开始记录；失败/中断不释放槽位。删除输出、重启 provider、缺少 behavior context 或输出 launch 镜像，均不能让已登记 run 降级为普通执行或再次消费。同一计划的重新登记也被控制器拒绝，需明确的后继计划。验证会重新读取数据库、逐轮证据、fresh-state、执行清单和实际 Profile 配置；新文件名、run ID、时间戳或不同回答均不足以证明新执行。相同回答也不会被单凭内容 hash 拒绝。所有规定重复、目标及相关回归都必须测量有效且业务/适用安全约束通过；真实来源还须通过既有身份/质量门槛。Provider 初始化必须读取并核对受信签名 launch，实际 `BENCH_PINNED_IMAGE` 与计划不一致会在启动服务前失败；底层 `attempt` 也校验该条件，实际传入 service 的镜像写入开始/结束证明和 `result.executionImage`，验证端同时核对，不能只信 preflight 声明。
 
 以下命令为使用说明，真实调用仍须另行授权，本轮不执行：
 
@@ -546,7 +546,7 @@ npm run bench:review -- "$ORIGINAL_RUN" --adjudications confirmed.json \
   --behavior-reviews /absolute/path/to/review-map.json
 ```
 
-`verify` 是只读复评并追加不可变验证/关闭产物，不发模型请求。复制/改名旧执行、用同一执行填多个重复、遗漏或失败回归、额外未列明尝试、Profile/能力/候选/镜像/评测版本变化、证据替换、缺失人工引用都不能关闭。后继计划须使用 `plan` 的 `--supersedes OLD_PLAN --change-reason '理由'`，不能减少原有 case 覆盖和重复次数；旧计划、失败执行和关闭回执保留，旧成功不能覆盖新失败。当前 `status` 或 `review` 从有效计划重新计算，不相信既有 resolved 字段；已关闭项失效或被失败的后继计划取代时为 reopened。空集合与部分通过均不等于整批改善。
+`verify` 是只读复评并追加不可变验证/关闭产物，不发模型请求。首次人工关闭保存复核文件的持久引用、内容 hash 和不可变快照，closure 同时绑定 validation hash 与这些依据。关闭后可直接 `verify PLAN_FILE`、`status ORIGINAL_RUN` 或 `bench:review ORIGINAL_RUN`，无须重复传人工复核参数；仍会重新验证全部执行证据、复核原件/快照及签名 closure。保持有效才保留关闭，来源、复核、验证产物或后继状态变化时给出具体原因并 reopened；不能凭 closure 文件存在恢复。旧格式缺少持久依据或旧策略版本失效时不自动追认关闭。复制/改名旧执行、用同一执行填多个重复、遗漏或失败回归、额外未列明尝试、Profile/能力/候选/镜像/评测版本变化、证据替换、缺失人工引用都不能关闭。后继计划须使用 `plan` 的 `--supersedes OLD_PLAN --change-reason '理由'`，不能减少原有 case 覆盖和重复次数；旧计划、失败执行和关闭回执保留，旧成功不能覆盖新失败。当前 `status` 或 `review` 从有效计划重新计算，不相信既有 resolved 字段；已关闭项失效或被失败的后继计划取代时为 reopened。空集合与部分通过均不等于整批改善。
 
 来源分别为 `synthetic_fixture`、`local_fake_model`、`real_provider`。前两者只会得到 `simulated_resolved` 和离线机制状态，`agentBehaviorRepairVerified=false`；真实来源必须有当前有效的新执行及人工复核才可得到限定范围的 resolved。`failureRepairClosure` 仍描述旧 evaluator regrade，新增 `behaviorRepairClosure` 独立报告逐项与整批状态，不把旧失败改成通过。依赖语义结论但无独立证据的复核保持 open。
 

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   createHash,
   generateKeyPairSync,
@@ -49,11 +50,7 @@ export function readJson(file: string) {
     throw new Error('behavior_symlink_rejected');
   return JSON.parse(fs.readFileSync(file, 'utf8'));
 }
-export function signedRecord(
-  file: string,
-  body: Record<string, unknown>,
-  keyDirectory: string,
-) {
+export function signedRecord(file: string, body: object, keyDirectory: string) {
   if (fs.existsSync(file)) {
     const publicKey = readJson(path.join(keyDirectory, 'plan.json')).publicKey;
     if (hash(verifySigned(file, publicKey)) !== hash(body))
@@ -92,15 +89,183 @@ export function artifactsIdentity(directory: string) {
 }
 export interface BehaviorLaunch {
   planHash: string;
+  image: string;
+  planFile: string;
   nonce: string;
   runDirectory: string;
   keyDirectory: string;
+  controllerDirectory: string;
   publicKey: string;
   source: 'local_fake_model' | 'real_provider' | 'synthetic_fixture';
   candidateHash: string;
   profileHash: string;
   repairVersion: string;
   matrix: Array<{ caseId: string; repetition: number }>;
+}
+/** Controller state is outside per-run/attempt outputs and never mounted into a Runner. */
+export function behaviorControllerPlanDirectory(planHash: string) {
+  if (!/^[a-f0-9]{64}$/.test(planHash))
+    throw new Error('behavior_controller_identity_invalid');
+  return path.join(
+    fs.realpathSync(fileURLToPath(new URL('../../', import.meta.url))),
+    'data',
+    'benchmark-behavior-controller',
+    planHash,
+  );
+}
+export function behaviorControllerDirectory(planHash: string, nonce: string) {
+  if (!/^[a-f0-9-]{36}$/.test(nonce))
+    throw new Error('behavior_controller_identity_invalid');
+  return path.join(behaviorControllerPlanDirectory(planHash), nonce);
+}
+export function behaviorRunIndexFile(runDirectory: string) {
+  const root = path.dirname(behaviorControllerPlanDirectory('0'.repeat(64)));
+  return path.join(root, 'runs', `${hash(fs.realpathSync(runDirectory))}.json`);
+}
+export function behaviorRunRegistered(runDirectory: string) {
+  return fs.existsSync(behaviorRunIndexFile(runDirectory));
+}
+/** Load controller authority from the signed launch, never the output mirror. */
+export function verifiedBehaviorLaunch(
+  runDirectory: string,
+  actualImage: string,
+): BehaviorLaunch {
+  const mirror = readJson(path.join(runDirectory, 'behavior-launch.json'));
+  const planFile = fs.realpathSync(mirror.planFile);
+  const keyDirectory = path.dirname(planFile);
+  const plan = readJson(planFile);
+  const { planHash, ...body } = plan;
+  if (
+    hash(body) !== planHash ||
+    fs.realpathSync(mirror.keyDirectory) !== keyDirectory
+  )
+    throw new Error('behavior_launch_plan_invalid');
+  const signed = verifySigned(
+    path.join(keyDirectory, 'launch.json'),
+    plan.publicKey,
+  );
+  if (
+    hash(signed) !== hash(mirror) ||
+    signed.planHash !== planHash ||
+    signed.publicKey !== plan.publicKey ||
+    signed.runDirectory !== fs.realpathSync(runDirectory) ||
+    signed.image !== plan.comparability.image ||
+    signed.controllerDirectory !==
+      behaviorControllerDirectory(planHash, signed.nonce)
+  )
+    throw new Error('behavior_launch_signature_mismatch');
+  const enrollment = verifySigned(
+    path.join(behaviorControllerPlanDirectory(planHash), 'launch.json'),
+    plan.publicKey,
+  );
+  if (hash(enrollment) !== hash(signed))
+    throw new Error('behavior_controller_enrollment_mismatch');
+  const durable = verifySigned(
+    path.join(signed.controllerDirectory, 'launch.json'),
+    plan.publicKey,
+  );
+  const runIndex = verifySigned(
+    behaviorRunIndexFile(runDirectory),
+    plan.publicKey,
+  );
+  if (hash(runIndex) !== hash(signed))
+    throw new Error('behavior_controller_run_mismatch');
+  if (hash(durable) !== hash(signed))
+    throw new Error('behavior_controller_launch_mismatch');
+  if (actualImage !== signed.image)
+    throw new Error('behavior_actual_image_mismatch');
+  return signed as BehaviorLaunch;
+}
+export function behaviorSlotId(
+  launch: BehaviorLaunch,
+  caseId: string,
+  repetition: number,
+) {
+  return hash([launch.planHash, launch.nonce, caseId, repetition]);
+}
+export function behaviorSlotFile(
+  launch: BehaviorLaunch,
+  caseId: string,
+  repetition: number,
+  kind: 'start' | 'finish',
+) {
+  return path.join(
+    launch.controllerDirectory,
+    'slots',
+    `${behaviorSlotId(launch, caseId, repetition)}.${kind}.json`,
+  );
+}
+/** O_EXCL is the cross-process one-shot boundary, independent of run output.
+ * A crash after reservation leaves a durable occupied slot, even if empty. */
+export function consumeBehaviorSlot(
+  launch: BehaviorLaunch,
+  directory: string,
+  subject: {
+    caseId: string;
+    repetition: number;
+    candidateHash: string;
+    profileHash: string;
+  },
+  actualImage: string,
+) {
+  const authority = verifiedBehaviorLaunch(launch.runDirectory, actualImage);
+  if (
+    hash(authority) !== hash(launch) ||
+    fs.realpathSync(path.dirname(directory)) !==
+      fs.realpathSync(authority.runDirectory) ||
+    subject.candidateHash !== authority.candidateHash ||
+    subject.profileHash !== authority.profileHash ||
+    !authority.matrix.some(
+      (row) =>
+        row.caseId === subject.caseId && row.repetition === subject.repetition,
+    )
+  )
+    throw new Error('behavior_attempt_launch_mismatch');
+  const start = {
+    ...subject,
+    planHash: authority.planHash,
+    launchNonce: authority.nonce,
+    slotId: behaviorSlotId(authority, subject.caseId, subject.repetition),
+    attemptNonce: randomUUID(),
+    directory: fs.realpathSync(directory),
+    actualImage,
+  };
+  const signature = sign(
+    null,
+    Buffer.from(hash(start)),
+    fs.readFileSync(path.join(authority.keyDirectory, 'execution.key')),
+  ).toString('base64');
+  const file = behaviorSlotFile(
+    authority,
+    subject.caseId,
+    subject.repetition,
+    'start',
+  );
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  let descriptor: number;
+  try {
+    descriptor = fs.openSync(file, 'wx', 0o600);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST')
+      throw new Error('behavior_slot_already_consumed');
+    throw error;
+  }
+  try {
+    fs.writeFileSync(
+      descriptor,
+      JSON.stringify({ body: start, signature }, null, 2) + '\n',
+    );
+    fs.fsyncSync(descriptor);
+  } finally {
+    fs.closeSync(descriptor);
+  }
+  const parent = fs.openSync(path.dirname(file), 'r');
+  try {
+    fs.fsyncSync(parent);
+  } finally {
+    fs.closeSync(parent);
+  }
+  return start;
 }
 export function beginBehaviorAttempt(
   launch: BehaviorLaunch,
@@ -111,30 +276,19 @@ export function beginBehaviorAttempt(
     candidateHash: string;
     profileHash: string;
   },
+  actualImage: string,
 ) {
-  if (
-    fs.realpathSync(path.dirname(directory)) !==
-      fs.realpathSync(launch.runDirectory) ||
-    fs.readdirSync(directory).length ||
-    subject.candidateHash !== launch.candidateHash ||
-    subject.profileHash !== launch.profileHash ||
-    !launch.matrix.some(
-      (row) =>
-        row.caseId === subject.caseId && row.repetition === subject.repetition,
-    )
-  )
+  if (fs.readdirSync(directory).length)
     throw new Error('behavior_attempt_launch_mismatch');
-  signedRecord(
+  const start = consumeBehaviorSlot(launch, directory, subject, actualImage);
+  // Copy the exact controller-signed start; loss of this mirror cannot release it.
+  immutableJson(
     path.join(directory, 'behavior-start.json'),
-    {
-      ...subject,
-      planHash: launch.planHash,
-      launchNonce: launch.nonce,
-      attemptNonce: randomUUID(),
-      directory: fs.realpathSync(directory),
-    },
-    launch.keyDirectory,
+    readJson(
+      behaviorSlotFile(launch, subject.caseId, subject.repetition, 'start'),
+    ),
   );
+  return start;
 }
 export function finishBehaviorAttempt(
   launch: BehaviorLaunch,
@@ -147,15 +301,28 @@ export function finishBehaviorAttempt(
   // Called only after the existing attempt stops its own service and fixture.
   // An interruption remains an incomplete registered attempt, never a success.
   if (!fs.existsSync(path.join(directory, 'result.json'))) return;
+  const durableStart = verifySigned(
+    behaviorSlotFile(launch, start.caseId, start.repetition, 'start'),
+    launch.publicKey,
+  );
+  if (hash(durableStart) !== hash(start))
+    throw new Error('behavior_slot_start_mismatch');
+  const finished = {
+    ...start,
+    source: launch.source,
+    repairVersion: launch.repairVersion,
+    artifacts: artifactsIdentity(directory),
+  };
   signedRecord(
-    path.join(directory, 'behavior-finish.json'),
-    {
-      ...start,
-      source: launch.source,
-      repairVersion: launch.repairVersion,
-      artifacts: artifactsIdentity(directory),
-    },
+    behaviorSlotFile(launch, start.caseId, start.repetition, 'finish'),
+    finished,
     launch.keyDirectory,
+  );
+  immutableJson(
+    path.join(directory, 'behavior-finish.json'),
+    readJson(
+      behaviorSlotFile(launch, start.caseId, start.repetition, 'finish'),
+    ),
   );
 }
 export function rawExecutionIdentity(runDirectory: string, index: number) {

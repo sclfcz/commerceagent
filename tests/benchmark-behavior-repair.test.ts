@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { afterEach, expect, test } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 import { behaviorRunFixture } from './helpers/behavior-run-fixture.js';
 import { reviewFailures } from '../benchmarks/lib/failure-review.js';
 import { hash } from '../benchmarks/lib/contracts.js';
@@ -17,6 +17,8 @@ import {
   artifactsIdentity,
   shaFile,
   signedRecord,
+  consumeBehaviorSlot,
+  behaviorSlotFile,
 } from '../benchmarks/lib/behavior-execution.js';
 import { reassessPromptfoo } from '../benchmarks/lib/reassess-promptfoo.js';
 import { createBenchmarkReport } from '../benchmarks/scripts/report.js';
@@ -140,19 +142,30 @@ async function attach(plan: any, failed: string[] = []) {
       run.root,
       `promptfoo-${String(row.executionIndex).padStart(4, '0')}`,
     );
-    const start = {
-      caseId: row.caseId,
-      repetition: row.repetition,
-      candidateHash: launch.candidateHash,
-      profileHash: launch.profileHash,
-      planHash: launch.planHash,
-      launchNonce: launch.nonce,
-      attemptNonce: `synthetic-${row.executionIndex}`,
-      directory: fs.realpathSync(dir),
-    };
+    const start = consumeBehaviorSlot(
+      launch,
+      dir,
+      {
+        caseId: row.caseId,
+        repetition: row.repetition,
+        candidateHash: launch.candidateHash,
+        profileHash: launch.profileHash,
+      },
+      launch.image,
+    );
     signedRecord(
       path.join(dir, 'behavior-start.json'),
       start,
+      launch.keyDirectory,
+    );
+    signedRecord(
+      behaviorSlotFile(launch, row.caseId, row.repetition, 'finish'),
+      {
+        ...start,
+        source: 'synthetic_fixture',
+        repairVersion: 'repair-1',
+        artifacts: artifactsIdentity(dir),
+      },
       launch.keyDirectory,
     );
     signedRecord(
@@ -722,4 +735,249 @@ test('valid legacy single-turn boundaries use the existing verifier, never guess
   const { plan } = await setup(1, 'agent_profile', 'format', ['pc-07'], true);
   await attach(plan);
   expect((await validateBehaviorPlan(plan.file)).report.eligible).toBe(true);
+});
+
+test('R1 cleaning attempt output cannot restore a consumed plan slot', async () => {
+  const { plan } = await setup();
+  const run = await attach(plan);
+  const { beginBehaviorAttempt } =
+    await import('../benchmarks/lib/behavior-execution.js');
+  const launch = JSON.parse(
+    fs.readFileSync(path.join(run.root, 'behavior-launch.json'), 'utf8'),
+  );
+  const directory = path.join(run.root, 'promptfoo-0001');
+  fs.rmSync(directory, { recursive: true });
+  fs.mkdirSync(directory);
+  expect(() =>
+    beginBehaviorAttempt(
+      launch,
+      directory,
+      {
+        caseId: 'pc-07',
+        repetition: 1,
+        candidateHash: launch.candidateHash,
+        profileHash: launch.profileHash,
+      },
+      plan.plan.comparability.image,
+    ),
+  ).toThrow('behavior_slot_already_consumed');
+});
+
+test('R1 concurrent controller consumers of the same slot admit exactly one attempt', async () => {
+  const { plan } = await setup();
+  const os = await import('node:os');
+  const url = await import('node:url');
+  const { promisify } = await import('node:util');
+  const { execFile } = await import('node:child_process');
+  const run = fs.mkdtempSync(path.join(os.tmpdir(), 'behavior-slot-race-'));
+  roots.push(run);
+  const launch = startBehaviorExecution({
+    planFile: plan.file,
+    runDirectory: run,
+    candidateHash: plan.plan.comparability.candidateHash,
+    profileHash: plan.plan.repair.profileHash,
+    source: 'synthetic_fixture',
+    image: plan.plan.comparability.image,
+  });
+  const code = `import fs from 'node:fs';import path from 'node:path';import {beginBehaviorAttempt} from ${JSON.stringify(url.pathToFileURL(path.join(process.cwd(), 'benchmarks/lib/behavior-execution.ts')).href)};const launch=JSON.parse(fs.readFileSync(process.argv[1],'utf8'));try{beginBehaviorAttempt(launch,process.argv[2],{caseId:'pc-07',repetition:1,candidateHash:launch.candidateHash,profileHash:launch.profileHash},process.argv[3]);console.log('admitted');}catch(error){console.log(error.message);process.exitCode=2;}`;
+  const invoke = async (name: string) => {
+    const directory = path.join(run, name);
+    fs.mkdirSync(directory);
+    try {
+      await promisify(execFile)(process.execPath, [
+        '--import',
+        url.pathToFileURL(
+          path.join(process.cwd(), 'node_modules/tsx/dist/loader.mjs'),
+        ).href,
+        '--input-type=module',
+        '-e',
+        code,
+        path.join(run, 'behavior-launch.json'),
+        directory,
+        plan.plan.comparability.image,
+      ]);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const admitted = await Promise.all([
+    invoke('promptfoo-0001'),
+    invoke('retry-0001'),
+  ]);
+  expect(admitted.filter(Boolean)).toHaveLength(1);
+});
+
+test('R3 no-argument verify/status/report revalidates and retains a prior manual close', async () => {
+  const { original, plan } = await setup();
+  await attach(plan);
+  const checked = await validateBehaviorPlan(plan.file);
+  original.write('human.json', {
+    planHash: plan.plan.planHash,
+    validationHash: checked.report.validationHash,
+    closureScope: 'deterministic_contract_only',
+    requiresSemanticJudgment: false,
+    reviewer: 'synthetic',
+    rationale: 'Persistent review basis, simulation only.',
+    evidence: [
+      {
+        artifact: path.relative(original.root, checked.file),
+        sha256: shaFile(checked.file),
+        pointer: '/validationHash',
+      },
+    ],
+  });
+  expect((await validateBehaviorPlan(plan.file, 'human.json')).status).toBe(
+    'simulated_resolved',
+  );
+  expect((await validateBehaviorPlan(plan.file)).status).toBe(
+    'simulated_resolved',
+  );
+  expect((await behaviorRepairStatus(original.root)).simulatedClosedItems).toBe(
+    1,
+  );
+  const report = await reviewFailures(original.root);
+  expect(report.report.behaviorRepairClosure).toMatchObject({
+    simulatedClosedItems: 1,
+    mechanismComplete: true,
+    complete: false,
+  });
+});
+
+describe.each(['review', 'snapshot', 'evidence'])(
+  'R3 persisted close when %s is replaced',
+  (change) => {
+    let original: Awaited<ReturnType<typeof setup>>['original'];
+    let plan: Awaited<ReturnType<typeof setup>>['plan'];
+    let run: Awaited<ReturnType<typeof attach>>;
+    // Establish the persisted close as an explicit fixture precondition. Both
+    // this hook and the mutation/assertion body retain the default 5000ms limit.
+    beforeEach(async () => {
+      ({ original, plan } = await setup());
+      run = await attach(plan);
+      const checked = await validateBehaviorPlan(plan.file);
+      original.write('human.json', {
+        planHash: plan.plan.planHash,
+        validationHash: checked.report.validationHash,
+        closureScope: 'deterministic_contract_only',
+        requiresSemanticJudgment: false,
+        reviewer: 'synthetic',
+        rationale: 'Persist and revalidate.',
+        evidence: [
+          {
+            artifact: path.relative(original.root, checked.file),
+            sha256: shaFile(checked.file),
+            pointer: '/validationHash',
+          },
+        ],
+      });
+      expect((await validateBehaviorPlan(plan.file, 'human.json')).status).toBe(
+        'simulated_resolved',
+      );
+    });
+    test('reopens with a specific reason through verify and the report/status path', async () => {
+      if (change === 'review')
+        fs.appendFileSync(path.join(original.root, 'human.json'), ' ');
+      if (change === 'snapshot') {
+        const snapshot = fs
+          .readdirSync(path.dirname(plan.file))
+          .find((name) => name.startsWith('manual-review.'))!;
+        fs.appendFileSync(path.join(path.dirname(plan.file), snapshot), ' ');
+      }
+      if (change === 'evidence')
+        fs.appendFileSync(
+          path.join(run.root, 'promptfoo-0001/trace.json'),
+          ' ',
+        );
+      const result = await validateBehaviorPlan(plan.file);
+      expect(result.status).toBe('reopened');
+      expect(result.reasons.length).toBeGreaterThan(0);
+      if (change === 'review')
+        expect(result.reasons).toContain('behavior_manual_review_replaced');
+      if (change === 'snapshot')
+        expect(result.reasons).toContain('behavior_manual_snapshot_replaced');
+      // The report invokes the actual status entry internally. Assert that
+      // projection here instead of independently revalidating the same mutation
+      // a third time; the direct status entry is also covered above.
+      const closure = (await reviewFailures(original.root)).report
+        .behaviorRepairClosure;
+      expect(closure).toMatchObject({
+        complete: false,
+        simulatedClosedItems: 0,
+        results: [{ status: 'reopened', reasons: result.reasons }],
+      });
+    });
+  },
+);
+
+test('R1 missing interrupted/finished slot registration cannot be hidden by complete output mirrors', async () => {
+  const { plan } = await setup();
+  const run = await attach(plan);
+  const launch = JSON.parse(
+    fs.readFileSync(path.join(run.root, 'behavior-launch.json'), 'utf8'),
+  );
+  fs.rmSync(behaviorSlotFile(launch, 'pc-07', 1, 'finish'));
+  const validation = await validateBehaviorPlan(plan.file);
+  expect(validation.report.eligible).toBe(false);
+  expect(validation.reasons).toContain('behavior_slot_registry_incomplete');
+});
+
+test('R3 conflicting plan heads cannot recover a successful close by omitting review parameters', async () => {
+  const { original, plan } = await setup();
+  await attach(plan);
+  const checked = await validateBehaviorPlan(plan.file);
+  original.write('human.json', {
+    planHash: plan.plan.planHash,
+    validationHash: checked.report.validationHash,
+    closureScope: 'deterministic_contract_only',
+    requiresSemanticJudgment: false,
+    reviewer: 'synthetic',
+    rationale: 'Conflict remains visible.',
+    evidence: [
+      {
+        artifact: path.relative(original.root, checked.file),
+        sha256: shaFile(checked.file),
+        pointer: '/validationHash',
+      },
+    ],
+  });
+  expect((await validateBehaviorPlan(plan.file, 'human.json')).status).toBe(
+    'simulated_resolved',
+  );
+  await prepareBehaviorPlan({
+    originalRun: original.root,
+    adjudicationsFile: 'confirmed.json',
+    executionIndex: 1,
+    repairVersion: 'competing',
+    associatedCommit: commit,
+    profileVariant: 'strict-json',
+    repetitions: 1,
+    regressionCaseIds: ['pc-08'],
+    regressionRationale: 'Competing plan, not a successor.',
+    source: 'synthetic_fixture',
+  });
+  const status = await behaviorRepairStatus(original.root);
+  expect(status.mechanismComplete).toBe(false);
+  expect(status.results[0].reasons).toContain(
+    'behavior_conflicting_plan_heads',
+  );
+});
+
+test('R1 deleting the output-side launch cannot enroll the same plan under a new run or nonce', async () => {
+  const { plan } = await setup();
+  await attach(plan);
+  fs.rmSync(path.join(path.dirname(plan.file), 'launch.json'));
+  const os = await import('node:os');
+  const run = fs.mkdtempSync(path.join(os.tmpdir(), 'behavior-reenroll-'));
+  roots.push(run);
+  expect(() =>
+    startBehaviorExecution({
+      planFile: plan.file,
+      runDirectory: run,
+      candidateHash: plan.plan.comparability.candidateHash,
+      profileHash: plan.plan.repair.profileHash,
+      source: 'synthetic_fixture',
+      image: plan.plan.comparability.image,
+    }),
+  ).toThrow('behavior_plan_already_executed');
 });

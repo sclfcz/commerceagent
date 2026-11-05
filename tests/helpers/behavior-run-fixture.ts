@@ -194,6 +194,7 @@ export async function behaviorRunFixture(
           definitionsForFixture(false, observed.fixture.data),
         ),
         runtimeSourceHash: runtimeSourceHash(process.cwd()),
+        executionImage: 'synthetic-fixture',
         profileContentHash: profile.profileHash,
         profileDefinitionHash: profile.definitionHash,
       });

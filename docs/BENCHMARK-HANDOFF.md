@@ -144,3 +144,11 @@ Judge 只抽取具有可验证轮次证据的 dev 样本；多轮 Judge 输入�
 推荐顺序是：原 dev 证据独立归因 → 人工确认 agent_profile/routing 且保持 open → 提交修复 Profile → 生成不可变计划 → 按计划一次启动完整矩阵 → 验证 → 人工填写绑定验证报告的模板 → 再次验证和汇总。不要为挑成功重跑同一计划；失败需创建带理由且不缩减范围/重复的后继计划。回执、原失败和旧计划均保留。人工模板与 review map 都在原私有结果目录，不能放入仓库或改动实际 holdout。
 
 `agentBehaviorRepairVerified` 仅在 real_provider、身份/测量/确定性矩阵及人工复核全部有效时表示该计划范围的真实行为验证；模拟来源永远为 false。`mechanismComplete` 是离线闭环机制状态，不能代替真实改善。当前本轮只授权离线测试/本地假模型；任何真实 Provider、Judge、生产回流与 holdout 都须单独授权。R5 重复复评性能优化仍延期。
+
+### 行为闭环独立复核修正（基线 f840347，待独立复核）
+
+- R1：将 plan/launch、run 索引和一次性槽位登记持久化到 `data/benchmark-behavior-controller/`，不能随 attempt 输出清理。失败/中断的开始记录保留、槽位不释放；不得用 provider 重启、删除输出镜像或省略底层 context 重获执行资格。并发同槽位只能有一个开始，重新验证需要明确的 successor plan。
+- R2：provider 必须验证签名 launch 和实际执行镜像；A/B 不一致在 service 启动前失败。实际镜像进入执行证明及原始结果，独立验证与计划/控制器登记一起核对。
+- R3：首次人工关闭保存不可变快照和带 hash 的持久引用。后续 `verify PLAN_FILE`、`status ORIGINAL_RUN`、`bench:review ORIGINAL_RUN` 无须重传参数，但会重新检查原人工依据、当前原始证据和签名关闭记录。任何失效或替换返回明确 reopened，历史回执仍不可变；原归因与 behavior 修复状态分开呈现。
+
+控制器目录属于受信本机持久状态，应独立保存；签名私钥只留原私有计划目录，不进入 Runner 或备份。本机 fake-model 集成新增了不重传人工参数的三种查询，结果仍必须为模拟关闭，不能标为真实 Agent 改善。R5 性能优化继续延期。

@@ -12,7 +12,10 @@ import {
 } from '../providers/fake-anthropic.js';
 import { reviewFailures } from '../lib/failure-review.js';
 import { prepareBehaviorPlan } from '../lib/behavior-plan.js';
-import { validateBehaviorPlan } from '../lib/behavior-validation.js';
+import {
+  validateBehaviorPlan,
+  behaviorRepairStatus,
+} from '../lib/behavior-validation.js';
 import { shaFile, immutableJson } from '../lib/behavior-execution.js';
 import { createBenchmarkReport } from './report.js';
 import { runFailureReview } from './review-failures.js';
@@ -203,6 +206,18 @@ export async function runBehaviorSelftest() {
       reviewed.report.behaviorRepairClosure?.simulatedClosedItems !== 1
     )
       throw new Error('behavior_selftest_closure_failed');
+    const restored = await validateBehaviorPlan(plan.file);
+    const status = await behaviorRepairStatus(original);
+    const queried = await runFailureReview([original]);
+    if (
+      restored.status !== 'simulated_resolved' ||
+      status.simulatedClosedItems !== 1 ||
+      queried.report.behaviorRepairClosure?.simulatedClosedItems !== 1 ||
+      queried.report.behaviorRepairClosure?.mechanismComplete !== true ||
+      queried.report.behaviorRepairClosure?.agentBehaviorRepairVerified !==
+        false
+    )
+      throw new Error('behavior_selftest_persistent_close_failed');
     const report = createBenchmarkReport(repaired);
     immutableJson(path.join(repaired, 'report.private.json'), report);
     const output = {
@@ -216,6 +231,14 @@ export async function runBehaviorSelftest() {
       measurementValid: report.measurementValidAttempts,
       businessPassed: report.businessPassedAttempts,
       mechanismComplete: true,
+      persistentCloseRevalidated: true,
+      noArgumentQueries: {
+        verify: restored.status,
+        status: status.simulatedClosedItems,
+        report: queried.report.behaviorRepairClosure?.simulatedClosedItems,
+        mechanismComplete:
+          queried.report.behaviorRepairClosure?.mechanismComplete,
+      },
       agentBehaviorRepairVerified: false,
       realModelCalls: 0,
       realJudgeCalls: 0,

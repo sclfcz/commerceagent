@@ -2,6 +2,7 @@ import {
   beginBehaviorAttempt,
   finishBehaviorAttempt,
   type BehaviorLaunch,
+  behaviorRunRegistered,
 } from './behavior-execution.js';
 import { candidateIdentity } from './behavior-evidence.js';
 import { auditFixtureCalls } from '../assertions/audit.js';
@@ -162,15 +163,22 @@ export async function attempt(
 ) {
   const { repository, pinnedImage, timeoutMs, freshStates } = context;
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  if (!context.behaviorLaunch && behaviorRunRegistered(path.dirname(directory)))
+    throw new Error('behavior_launch_missing');
   if (context.behaviorLaunch)
-    beginBehaviorAttempt(context.behaviorLaunch, directory, {
-      caseId: test.id,
-      repetition,
-      candidateHash: candidateIdentity(
-        candidate as unknown as Record<string, unknown>,
-      ),
-      profileHash: hash(profileSelection?.profile ?? {}),
-    });
+    beginBehaviorAttempt(
+      context.behaviorLaunch,
+      directory,
+      {
+        caseId: test.id,
+        repetition,
+        candidateHash: candidateIdentity(
+          candidate as unknown as Record<string, unknown>,
+        ),
+        profileHash: hash(profileSelection?.profile ?? {}),
+      },
+      pinnedImage,
+    );
   const sourceHash = runtimeSourceHash(repository);
   if (sourceHash !== context.expectedRuntimeSourceHash)
     throw new ContextFailure();
@@ -475,6 +483,7 @@ export async function attempt(
       profileVariant: profileSelection?.id ?? 'default',
       profileDefinitionHash: profileSelection?.definitionHash ?? null,
       repetition,
+      executionImage: pinnedImage,
       output: observation.output,
       ...assessment,
       businessPass: business.pass,

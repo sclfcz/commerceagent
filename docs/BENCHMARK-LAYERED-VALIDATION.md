@@ -231,3 +231,31 @@ BENCH_CONTAINER_IMAGE=commerceagent-behavior-validation:local \
 实现者自审使用本机 open-code-review-delegate 的确定性 preview/rule，无外部模型；14 个 reviewable 文件逐一检查，测试及文档另检，不称为独立审查。修复了人工引用短路、关闭/验证产物被替换时的 reopened、后继失败不能回选旧成功、模拟/真实状态分离及旧单轮规范化身份提取。此前类型、格式、文档、构建及 diff 检查结果保留；此次文档检查和完整集成的实际结果另行记录。必需集成阻塞已消除，按交付流程提交后冻结等待独立复核，不提前宣称阶段验收通过。
 
 真实 Provider/Judge 调用 0，真实 Agent 改善验证 0，实际 holdout 读取/运行 0。R5 延期；选型规则、原工作树 .gitignore/CLAUDE.md、个人材料和已验收分支未改。当前新增能力仅待独立复核，历史验收通过结论仍只属于 `64133fe`。
+
+## 行为闭环 R1–R3 定向修正（2026-11-05，基线 f840347，待独立复核）
+
+冻结基线为 `f84034722fed9905ef9e45cd889a97499580c481`，分支/工作树保持 `codex/benchmark-behavior-rerun` / `/private/tmp/commerceagent-behavior-rerun`。本节不覆盖此前交付和历史验证结论。本次仅正确性修正：
+
+- R1：受信控制器的 `data/benchmark-behavior-controller/` 保存与可清理输出分离的 plan/launch 登记、run 索引和带签名的槽位 start/finish。槽位在任何 fixture/service 启动前由独占创建原子消费并 fsync；失败/中断保留占用。provider 重启、输出清理、同槽位并发、直接进入 attempt 或省略 context 均不能重获资格。验证核对完整固定矩阵登记、所有原始证据及输出镜像。重试必须声明 successor，不能重登记同一计划。
+- R2：provider 初始化验证签名 launch 与计划、控制器登记，并比较实际 pinnedImage；底层 attempt 再校验一次。实际传入 service 的镜像进入 start/finish 和 result.executionImage，由验证端核对。新增 provider 测试走真实初始化/调度，只有 service 启动被替换为合成中断；A/B 不一致须在启动前拒绝，A/A 须实际将 A 传给 service。
+- R3：首次关闭保存原人工文件的持久引用及 hash、不可变快照、validation hash 与签名 closure。无参数 verify/status/失败复核报告会重新核验这些依据及全部当前证据，不能只看 closure 存在。替换人工文件/快照/原始证据会明确 reopened，successor 与冲突计划仍受原保护。内部原始归因复建不递归投影修复状态；旧 evaluator regrade、模拟/真实结果边界保留。
+
+### 本次实际执行（不与历史相加）
+
+基线反例：`baseline-tests.log` 为 2 文件、28 通过/5 失败，证明旧实现允许输出清理/并发重复消费、实际镜像 B、provider 重启后重新启动，以及无参数查询丢失关闭。后续中间定向组的 33、65、66 项通过记录分别保留，不能替代最终代码结果。
+
+最终集中命令为上一节原 14 文件命令，再追加 `tests/benchmark-behavior-provider.test.ts`，固定 `--maxWorkers=1`，共 15 文件/215 项。完整命令存本机 `concentrated-command.txt`。**最新完整结果为 14 文件通过、1 文件失败；213 项通过、2 项失败、0 跳过，141.81 秒，exit=1**，日志 `concentrated-fixture-hooks.log`。两项均为测试主体的原 5000ms 超时：`one closed repair cannot complete a batch containing another unresolved failure`（5142ms）和 `R3 no-argument verify/status/report revalidates and retains a prior manual close`（5132ms）。没有观察到行为断言失败，但集中回归门槛未通过，不能称验证全部完成。
+
+全部首次失败和中间结果保留：`targeted-run-index.log` 为 40 通过/4 超时；原四项隔离后通过（33 项名称过滤），不能替代组验证。`concentrated.log` 为 214 通过/1 超时；`concentrated-final.log` 的 112 失败由沙箱禁止回环监听 `listen EPERM 127.0.0.1` 引起；启用本机监听后 `concentrated-local-listener.log` 为 214 通过/1 超时。R3 替换反例移除第三次重复复评，改为检查实际 report→status 投影的 reopened 和原因；建立关闭前提单列 fixture hook，hook/主体均保持默认 5000ms，所有反例/断言保留。此后不继续自动重跑至通过，不放宽阈值、不跳过测试、不停止用户进程。进程快照显示用户应用 CPU 占用较高，但没有足够证据证明超时根因；R5 生产复评性能优化仍延期。
+
+### 当前源码的完整 Container／本地假模型集成
+
+实际命令仍为 `BENCH_CONTAINER_IMAGE=commerceagent-behavior-validation:local node --import tsx benchmarks/scripts/behavior-selftest.ts`。`integration-final.log` exit=0，21 次本机假模型请求；原失败保留，cp-01 与 cp-09 各 2 次，共 4 次新执行全部测量有效、业务通过。实际路径覆盖 provider→attempt→Container/API/SDK→fixture→采集→独立复评→验证→人工模拟关闭→report，随后不重传人工参数，verify 保持 `simulated_resolved`，status 与 report 均保留 1 项模拟关闭和 mechanismComplete=true。`agentBehaviorRepairVerified=false`，不是实际 Agent 行为改善。
+
+证据根目录为 `/private/var/folders/qg/xws_10z567gdvpg8qycr16nm0000gn/T/commerce-behavior-selftest-DhrXc2`。镜像不可变 ID 为 `sha256:a3b3a2c3e11374f752fc2fdbcb406f6618e520d49f1221dc248a6868058f7c60`；Runner/product 源码本次未修改，原镜像构建清单的 66 个当前文件 hash 全匹配。`integration-audit.json` 另核验当前策略版本、4 组控制器/镜像/证据签名、实际 image、原失败、人工快照及引用 hash、新旧各类身份不复用。集成后仅测试组织/文档调整，机制源码 hash 与集成证据策略匹配。早期 `integration-first.log` 的 27 请求属于中间实现，不能算最终代码结果。
+
+实现者自审使用本机 open-code-review-delegate 的 preview/rule，仅确定性工具，不发外部模型；8 个 reviewable 文件逐一检查，测试和文档另外核对，0 跳过。不将自审称为独立验收。必要工程检查以本轮日志为准；集中套件的上述两个超时仍为未解决验证缺口，不用历史 199/171 项通过替代。本轮未运行完整 make test 或无关剩余套件。
+
+真实 Provider/Judge 调用和实际 holdout 访问均为 0。签名私钥不挂入 Runner、不进入备份；控制器签名登记及本地合成执行证据单独归档，历史备份不覆盖。选型规则、原工作树个人材料和已验收分支不变；不推送、不合并。提交后冻结，等待独立复核，不宣称独立验收通过。
+
+本次工程检查实际结果：`npm run bench:typecheck`、`make typecheck`、`make build`、`npm run format:changed`、全部本次文件显式 Prettier 检查、`npm run docs:check`、`git diff --check` 均 exit=0；构建保留既有前端分包体积警告。工程检查通过不取消上述集中回归 exit=1 的缺口。完整命令、时间、退出码及源码 hash 分别保存在持久归档的 `engineering-results.json` 与 `final-source-manifest.json`。

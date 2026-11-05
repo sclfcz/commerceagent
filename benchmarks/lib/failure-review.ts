@@ -217,6 +217,8 @@ function summarizeToolResult(result: unknown) {
 }
 
 export interface FailureReviewOptions {
+  /** Internal original-evidence reconstruction must not recursively project repair state. */
+  includeBehaviorRepairs?: boolean;
   behaviorReviews?: Record<string, string>;
   /** Completed copy of the generated template, kept inside this private run. */
   adjudicationsFile?: string;
@@ -760,7 +762,11 @@ export async function reviewFailures(
     ),
   }));
   const counts = summarizeAttributions(reviews);
-  const behaviorClosure = options.behaviorReviews
+  const includeBehavior =
+    options.includeBehaviorRepairs !== false &&
+    (options.behaviorReviews !== undefined ||
+      fs.existsSync(path.join(runDirectory, 'behavior-repairs')));
+  const behaviorClosure = includeBehavior
     ? await (
         await import('./behavior-validation.js')
       ).behaviorRepairStatus(runDirectory, options.behaviorReviews)
@@ -768,9 +774,9 @@ export async function reviewFailures(
   const revision = hash({
     evidenceRevision,
     adjudicationsHash: adjudications?.sha256 ?? null,
-    ...(options.behaviorReviews
+    ...(behaviorClosure
       ? {
-          behaviorReviewInputHash: hash(options.behaviorReviews),
+          behaviorReviewInputHash: hash(options.behaviorReviews ?? {}),
           behaviorStateHash: hash(behaviorClosure),
         }
       : {}),
@@ -780,7 +786,8 @@ export async function reviewFailures(
     reviews.length > 0 &&
     reviews.every(
       (row) =>
-        row.attribution.category === 'agent_error' &&
+        row.observedBusinessPass === false &&
+        row.evidence.measurementValid === true &&
         behaviorClosure.results.some(
           (state) =>
             state.executionIndex === row.executionIndex &&
@@ -798,7 +805,8 @@ export async function reviewFailures(
               reviews.length > 0 &&
               reviews.every(
                 (row) =>
-                  row.attribution.category === 'agent_error' &&
+                  row.observedBusinessPass === false &&
+                  row.evidence.measurementValid === true &&
                   behaviorClosure.results.some(
                     (state) =>
                       state.executionIndex === row.executionIndex &&
