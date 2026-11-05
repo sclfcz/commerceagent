@@ -45,6 +45,7 @@ import {
 } from './context.js';
 import { loadProfileVariant } from './profile-variants.js';
 import { verifyInterruptionEvidence } from './interruption-evidence.js';
+import { readControllerInterruption } from './behavior-execution.js';
 import {
   evaluateLayeredQuality,
   summarizeLayeredQuality,
@@ -499,6 +500,23 @@ export function reassessPromptfoo(
     ];
     const interruptionFile = path.join(attemptDirectory, 'interruption.json');
     const interruptionPresent = fs.existsSync(interruptionFile);
+    let controllerInterruption: ReturnType<typeof readControllerInterruption> =
+      null;
+    let controllerInvalid = false;
+    try {
+      controllerInterruption = readControllerInterruption(runDirectory, row);
+    } catch {
+      controllerInvalid = true;
+    }
+    // Controller state is outside the run. Bind its verified content without
+    // introducing an escaping path into the run-relative artifact manifest.
+    const controllerEvidence = controllerInterruption
+      ? {
+          controllerInterruptionEvidenceHash: sha256(
+            controllerInterruption.file,
+          ),
+        }
+      : {};
     const completionInterruption = interruptionPresent
       ? verifyInterruptionEvidence({
           directory: attemptDirectory,
@@ -536,6 +554,8 @@ export function reassessPromptfoo(
         }
       }
       const partialFailure =
+        (controllerInvalid ? 'collection_incomplete' : null) ??
+        controllerInterruption?.failure ??
         interruption?.failure ??
         (partialTrace?.failure === 'upstream_error' ||
         partialTrace?.failure === 'queue_timeout' ||
@@ -548,6 +568,7 @@ export function reassessPromptfoo(
           : 'collection_incomplete');
       if (!interruption) evidenceComplete = false;
       reassessed.push({
+        ...controllerEvidence,
         candidate: row.candidateAlias,
         caseId: row.caseId,
         profileVariant:
@@ -559,8 +580,13 @@ export function reassessPromptfoo(
         qualityEligible: false,
         pass: false,
         measurementFailure: partialFailure,
-        ...(typeof runtimeResult?.diagnosticCode === 'string'
-          ? { diagnosticCode: runtimeResult.diagnosticCode }
+        ...(controllerInterruption ||
+        typeof runtimeResult?.diagnosticCode === 'string'
+          ? {
+              diagnosticCode:
+                controllerInterruption?.diagnosticCode ??
+                runtimeResult?.diagnosticCode,
+            }
           : {}),
         businessFailure: null,
         failure: partialFailure,
@@ -718,6 +744,8 @@ export function reassessPromptfoo(
       // A full candidate trace does not imply its cleanup/commit succeeded.
       // Invalid interruption evidence is also never silently treated as success.
       transportFailure:
+        (controllerInvalid ? 'collection_incomplete' : null) ??
+        controllerInterruption?.failure ??
         completionInterruption?.failure ??
         (interruptionPresent
           ? 'collection_incomplete'
@@ -789,6 +817,7 @@ export function reassessPromptfoo(
           })
         : null;
     reassessed.push({
+      ...controllerEvidence,
       candidate: candidate.alias,
       caseId: test.id,
       caseContractStatus,
@@ -800,6 +829,9 @@ export function reassessPromptfoo(
       ...assessment,
       businessPass: business.pass,
       businessChecks: business.checks,
+      ...(controllerInterruption
+        ? { diagnosticCode: controllerInterruption.diagnosticCode }
+        : {}),
       ...(interruptionPresent
         ? { interruptionEvidenceHash: sha256(interruptionFile) }
         : {}),

@@ -277,12 +277,12 @@ export function beginBehaviorAttempt(
     profileHash: string;
   },
   actualImage: string,
-  onAcquired?: () => void,
+  onAcquired?: (start: ReturnType<typeof consumeBehaviorSlot>) => void,
 ) {
   if (fs.readdirSync(directory).length)
     throw new Error('behavior_attempt_launch_mismatch');
   const start = consumeBehaviorSlot(launch, directory, subject, actualImage);
-  onAcquired?.();
+  onAcquired?.(start);
   // Copy the exact controller-signed start; loss of this mirror cannot release it.
   immutableJson(
     path.join(directory, 'behavior-start.json'),
@@ -330,20 +330,18 @@ export function finishBehaviorAttempt(
 }
 export function interruptBehaviorAttempt(
   launch: BehaviorLaunch,
-  directory: string,
+  start: ReturnType<typeof consumeBehaviorSlot>,
+  reason: { failure: string; diagnosticCode: string | null },
 ) {
-  const start = verifySigned(
-    path.join(directory, 'behavior-start.json'),
-    launch.publicKey,
-  );
   const durable = verifySigned(
     behaviorSlotFile(launch, start.caseId, start.repetition, 'start'),
     launch.publicKey,
   );
   if (hash(start) !== hash(durable))
     throw new Error('behavior_slot_start_mismatch');
-  // An interruption dominates even a finish whose persistence threw late.
-  // Never rewrite an already signed finish proof.
+  // The admitted start plus the controller are sufficient. Run output can be
+  // unreadable/unwritable; do not require a result, interruption or mirror.
+  // This tombstone dominates a finish without editing its original signature.
   signedRecord(
     path.join(
       launch.controllerDirectory,
@@ -353,11 +351,46 @@ export function interruptBehaviorAttempt(
     {
       ...start,
       status: 'interrupted',
-      resultHash: shaFile(path.join(directory, 'result.json')),
-      interruptionHash: shaFile(path.join(directory, 'interruption.json')),
+      failure: reason.failure,
+      diagnosticCode: reason.diagnosticCode,
     },
     launch.keyDirectory,
   );
+}
+
+/** Independent readers must also see aborts when output-side recovery failed. */
+export function readControllerInterruption(
+  runDirectory: string,
+  subject: { caseId: string; repetition: number },
+) {
+  if (!behaviorRunRegistered(runDirectory)) return null;
+  const index = readJson(behaviorRunIndexFile(runDirectory));
+  const launch = verifiedBehaviorLaunch(runDirectory, index.body?.image);
+  const file = path.join(
+    launch.controllerDirectory,
+    'slots',
+    behaviorSlotId(launch, subject.caseId, subject.repetition) +
+      '.interrupted.json',
+  );
+  if (!fs.existsSync(file)) return null;
+  const interrupted = verifySigned(file, launch.publicKey);
+  const start = verifySigned(
+    behaviorSlotFile(launch, subject.caseId, subject.repetition, 'start'),
+    launch.publicKey,
+  );
+  const { status, failure, diagnosticCode, ...identity } = interrupted;
+  if (
+    hash(identity) !== hash(start) ||
+    status !== 'interrupted' ||
+    !['environment', 'context_mismatch', 'collection_incomplete'].includes(
+      failure,
+    ) ||
+    (diagnosticCode !== null &&
+      (typeof diagnosticCode !== 'string' ||
+        !/^[a-z0-9_:-]+$/i.test(diagnosticCode)))
+  )
+    throw new Error('behavior_controller_interruption_invalid');
+  return { file, failure, diagnosticCode };
 }
 export function rawExecutionIdentity(runDirectory: string, index: number) {
   const directory = safeArtifactPath(

@@ -294,3 +294,21 @@ Docker 29.5.2；Runner 镜像 sha256:a3b3a2c3e11374f752fc2fdbcb406f6618e520d49f1
 版本记录：首次集中 222 项通过为 82.46 秒、首次集成根目录后缀 2scaAB；随后 format:changed 改变了新增 attempt-outcome.ts 的字面 hash，虽逻辑不变，policyRevision 也改变。保留这两份旧成功记录；格式固定后的相同最终源码重新集中执行 222 项通过（82.83 秒），并完成 TWpPm8 的完整集成（30 次本机请求、exit=0）。两轮计数不相加，最终记录以后者为准。
 
 最终工程检查：格式固定后 benchmark 与项目 typecheck、make build 全部 exit=0；format:changed、全部改动/新增文件显式 Prettier、文档检查和 git diff --check 均通过，最后文档补记也单独检查。构建仅保留 Node DEP0205 弃用及前端分包体积警告。实现者自审以本机 OCR preview/rule 覆盖 6 个代码文件（0 跳过），测试/文档另检；未请求外部模型，不称独立审查。
+
+## 二次持久化故障定向收尾（2026-11-05，基线 e79784d，待独立复核）
+
+冻结基线 e79784d6be4a57af14b4bed31bb0e1f0576df3ab，分支 codex/benchmark-behavior-rerun，原隔离工作树保留。只修正已准入执行的异常恢复链，不增加功能、阈值或 R5 优化，不修改选型规则。
+
+根因：失败结果写入与 interruption evidence 保存未分别保护，二次 I/O 抛错会跳过序列及控制器登记并替换首因；控制器还硬性读取运行输出。现将四步逐一保护，在本调用中保留首因/失败结果，并记录二次安全诊断；始终重新抛出首个异常。准入回调传递已经取得的 start 身份，中断登记只核对控制器原 start 与私有签名材料，不读取输出 result、interruption 或 start 镜像。最小中断记录绑定原槽位身份、首个失败分类及诊断，不修改已签名 finish，不释放槽位。独立复评验签消费控制器中断，残留成功 trace/result 也不合格。
+
+新增 7 项 dev/合成反例：原执行失败后失败 result 写入失败；保存 interruption 时读快照失败；interruption 写入失败；序列追加失败；控制器登记失败；finish 已写后抛错且输出 result/interruption 不可写、输出目录文件不可读但控制器可写；直接调用 attempt 时 result/interruption/序列三处同时失败，仍抛出相同的首个 Error 对象。分别核对 provider/调用方首因、独立步骤执行、最小签名中断、原 finish 字节不变、独立复评及行为验证不能关闭。模型/服务 I/O 是合成重放，实际准入、持久化、验签和独立复评未 mock 成通过。
+
+必要边界：控制器和签名材料可用时能登记输出侧故障；不保证所有存储/签名材料均不可用时落盘。调用方仍失败，既有缺失证据/parity/中断门禁不移除。二次诊断在内存持续追加，不声称此前失败的磁盘写入包含后续全部诊断。原 regrade、模拟/真实隔离及两个超时场景的全部断言保留。
+
+实现者自审发现新控制器 hash 不能作为越界 sourceFiles 路径交给失败报告；改为独立结果中的已验签控制器证据 hash，保留原有运行目录路径保护，并补断言。第一次集中 16 文件/229 项通过为 86.62 秒，属于此自审修正前源码，日志保留，不用于最终版本。最终格式固定、自审修正后一次完整集中执行为 **16 文件、229 通过、0 失败、0 跳过，97.43 秒，exit=0**；原 222 项与新增 7 项同组运行，不合并历史计数。完整命令为本机 concentrated-command.txt，最终日志 concentrated-after-review.log，源码身份见 tested-final-source-manifest.json。定向 provider 为 19 项通过、21.06 秒，是较早局部检查；不替代最终集中结果。没有完整 make test 或无关剩余大套件通过结论。
+
+完整 Container 集成命令为 BENCH_CONTAINER_IMAGE=commerceagent-behavior-validation:local node --import tsx benchmarks/scripts/behavior-selftest.ts，本轮 exit=0、136.509 秒、27 次本机假模型请求。原失败保持 false；目标 cp-01 与回归 cp-09 各 2 次，4/4 新执行测量有效、业务通过。无参数 verify/status/report 保持模拟关闭（1 项、mechanismComplete=true），agentBehaviorRepairVerified=false，不能表述为真实 Agent 改善。证据根目录 /private/var/folders/qg/xws_10z567gdvpg8qycr16nm0000gn/T/commerce-behavior-selftest-ZwEvjA；当前 Docker 29.5.2，镜像 sha256:a3b3a2c3e11374f752fc2fdbcb406f6618e520d49f1221dc248a6868058f7c60，66 个当前 Runner 构建上下文文件 hash 与既有镜像清单匹配，产品/Runner 源码未改。实际执行入口、采集、复评、行为验证、人工模拟关闭和报告均经过，签名/原始证据/新旧身份/人工复核快照/当前 policyRevision 审计通过。
+
+最终集中测试与集成对应相同最终机制源码，tested-final-source-manifest.json 和 integration-audit.json 记录 hash；随后只更新文档。benchmark/项目类型检查、构建、format:changed、改动文件显式格式、文档和 diff 检查均以本轮日志为准。构建包含既有 Node DEP0205 及前端分包体积警告，不掩盖为无警告。实现者自审使用 OCR preview/rule，3 个代码文件逐项检查、0 跳过，测试/文档另检；无外部模型，不称独立验收。
+
+本轮真实模型/Judge 调用、实际 holdout 访问均为 0；保留原冻结提交及历史备份。持久归档排除私钥和凭据，保存控制器签名登记、原始合成执行证据和本轮完整日志；不改选型规则、原工作区 .gitignore/CLAUDE.md 或个人材料，不推送、不合并。提交后冻结等待独立复核，不自行宣称验收通过。

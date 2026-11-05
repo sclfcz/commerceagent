@@ -1,5 +1,6 @@
 import {
   type AttemptInvocation,
+  diagnosticCode,
   failedAttemptResult,
   readCandidateResult,
 } from './attempt-outcome.js';
@@ -169,6 +170,7 @@ export async function attempt(
   invocation: AttemptInvocation = { owned: false },
 ) {
   let owned = false;
+  let acquiredStart: ReturnType<typeof beginBehaviorAttempt> | undefined;
   invocation.owned = false;
   delete invocation.result;
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -190,7 +192,8 @@ export async function attempt(
           profileHash: hash(profileSelection?.profile ?? {}),
         },
         context.pinnedImage,
-        () => {
+        (start) => {
+          acquiredStart = start;
           owned = invocation.owned = true;
         },
       );
@@ -212,7 +215,7 @@ export async function attempt(
     return completed;
   } catch (error) {
     if (owned) {
-      const previous = readCandidateResult(directory);
+      const previous = invocation.result ?? readCandidateResult(directory);
       const failure =
         error instanceof ContextFailure
           ? 'context_mismatch'
@@ -231,29 +234,41 @@ export async function attempt(
         previous,
       });
       invocation.result = result;
+      const persistenceFailures: Array<{ step: string; code: string | null }> =
+        [];
+      Object.assign(result, { persistenceFailures });
+      const protect = (step: string, operation: () => void) => {
+        try {
+          operation();
+        } catch (secondary) {
+          // Caller-visible diagnostics are bounded codes, never raw I/O text.
+          persistenceFailures.push({ step, code: diagnosticCode(secondary) });
+        }
+      };
       // Keep the first real failure, including when sequence/finish persistence
       // or another cleanup step also fails. A signed success is never edited.
-      privateJson(path.join(directory, 'result.json'), result);
-      persistInterruptionEvidence({
-        directory,
-        candidate: candidate.alias,
-        caseId: test.id,
-        failure,
-        stage: (error as any)?.attemptStage ?? 'result_or_finish_commit',
-        turnObserved: failure === 'collection_incomplete',
-        error,
+      protect('failure_result', () =>
+        privateJson(path.join(directory, 'result.json'), result),
+      );
+      protect('interruption_evidence', () =>
+        persistInterruptionEvidence({
+          directory,
+          candidate: candidate.alias,
+          caseId: test.id,
+          failure,
+          stage: (error as any)?.attemptStage ?? 'result_or_finish_commit',
+          turnObserved: failure === 'collection_incomplete',
+          error,
+        }),
+      );
+      protect('execution_sequence', () => invocation.recordSequence?.());
+      protect('controller_interruption', () => {
+        if (context.behaviorLaunch && acquiredStart)
+          interruptBehaviorAttempt(context.behaviorLaunch, acquiredStart, {
+            failure,
+            diagnosticCode: diagnosticCode(error),
+          });
       });
-      try {
-        invocation.recordSequence?.();
-      } catch {
-        /* The failure remains visible in the owned result/start. */
-      }
-      try {
-        if (context.behaviorLaunch)
-          interruptBehaviorAttempt(context.behaviorLaunch, directory);
-      } catch {
-        /* Missing/invalid finish or artifact hashes cannot validate as success. */
-      }
     }
     throw error;
   }

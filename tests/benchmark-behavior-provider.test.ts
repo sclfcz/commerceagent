@@ -15,6 +15,7 @@ import { runtimeSourceHash } from '../benchmarks/lib/attempt.js';
 import { parseCandidates } from '../benchmarks/lib/contracts.js';
 import Database from 'better-sqlite3';
 import { reassessPromptfoo } from '../benchmarks/lib/reassess-promptfoo.js';
+import { validateBehaviorPlan } from '../benchmarks/lib/behavior-validation.js';
 import { verifySigned } from '../benchmarks/lib/behavior-execution.js';
 import { shaFile } from '../benchmarks/lib/behavior-execution.js';
 // Only model/service I/O is scripted. Ownership, persistence, controller,
@@ -26,6 +27,7 @@ const controller = vi.hoisted(() => ({
   fixture: null as any,
   close: vi.fn(async () => {}),
   finishMode: '' as string,
+  onFinished: null as (() => void) | null,
   stop: vi.fn(async () => {}),
   startService: vi.fn(async (_options: { image: string }) => {
     throw new Error('synthetic_interruption');
@@ -81,6 +83,7 @@ vi.mock('../benchmarks/lib/behavior-execution.js', async (original) => {
       if (controller.finishMode === 'before')
         throw new Error('synthetic_finish_before');
       const result = actual.finishBehaviorAttempt(...args);
+      controller.onFinished?.();
       if (controller.finishMode === 'after')
         throw new Error('synthetic_finish_after');
       return result;
@@ -90,6 +93,7 @@ vi.mock('../benchmarks/lib/behavior-execution.js', async (original) => {
 const roots: string[] = [];
 const oldEnv = { ...process.env };
 afterEach(() => {
+  vi.restoreAllMocks();
   roots
     .splice(0)
     .forEach((root) => fs.rmSync(root, { recursive: true, force: true }));
@@ -111,6 +115,7 @@ afterEach(() => {
     controller.fixture =
       null;
   controller.finishMode = '';
+  controller.onFinished = null;
   controller.close.mockReset().mockImplementation(async () => {});
   controller.stop.mockReset().mockImplementation(async () => {});
   vi.resetModules();
@@ -548,6 +553,15 @@ describe.each(['cleanup', 'before', 'after', 'service_stop'])(
       else expect(slots.some((n) => n.endsWith('.finish.json'))).toBe(false);
       const assessment = writeAssessmentInputs(run, response);
       expect(assessment.results[0].measurementValid).toBe(false);
+      expect(
+        Object.keys(assessment.results[0].sourceHashes).some((name) =>
+          name.split(/[\\/]/).includes('..'),
+        ),
+      ).toBe(false);
+      if (mode !== 'controller_write')
+        expect(
+          assessment.results[0].controllerInterruptionEvidenceHash,
+        ).toMatch(/^[a-f0-9]{64}$/);
       expect(assessment.results[0].measurementFailure).toBe(
         disk.measurementFailure,
       );
@@ -613,4 +627,244 @@ test('independent provider reentry cannot write evidence or sequence before the 
   const assessment = writeAssessmentInputs(run, original);
   expect(assessment.results[0].measurementValid).toBe(false);
   expect(assessment.results[0].diagnosticCode).toBe('original_service_failure');
+});
+
+// Fail individual recovery operations after admission, without changing the
+// executor/evaluator or short-circuiting the independent reassessment.
+describe.each([
+  'result_write',
+  'interruption_read',
+  'interruption_write',
+  'sequence_write',
+  'controller_write',
+  'late_finish_output_io',
+])('secondary persistence fault: %s', (mode) => {
+  let prepared: Awaited<ReturnType<typeof scenario>>;
+  beforeEach(async () => {
+    prepared = await scenario();
+    if (mode === 'late_finish_output_io') await replayExecution();
+  }, 5000);
+  test('preserves the first exception and runs the remaining recovery operations', async () => {
+    const { run, plan, context } = prepared;
+    const directory = path.join(run, 'promptfoo-0001');
+    const resultFile = path.join(directory, 'result.json'),
+      interruptionFile = path.join(directory, 'interruption.json');
+    const sequenceFile = path.join(run, 'execution-sequence.jsonl');
+    const launch = JSON.parse(
+      fs.readFileSync(path.join(run, 'behavior-launch.json'), 'utf8'),
+    );
+    const slots = path.join(launch.controllerDirectory, 'slots');
+    const first = Object.assign(new Error('first_owned_execution_failure'), {
+      code: 'FIRST_EXECUTION',
+    });
+    const finishImages: Record<string, Buffer> = {};
+    const faults: string[] = [];
+    const ioError = () =>
+      Object.assign(
+        new Error('synthetic secondary path text must not escape'),
+        { code: 'EIO' },
+      );
+    const installFaults = () => {
+      const write = fs.writeFileSync.bind(fs),
+        read = fs.readFileSync.bind(fs),
+        append = fs.appendFileSync.bind(fs);
+      vi.spyOn(fs, 'writeFileSync').mockImplementation(
+        (file: any, ...args: any[]) => {
+          const name = String(file);
+          if (
+            (mode === 'result_write' && name === resultFile) ||
+            (mode === 'interruption_write' && name === interruptionFile) ||
+            (mode === 'controller_write' &&
+              name.startsWith(slots) &&
+              name.endsWith('.interrupted.json')) ||
+            (mode === 'late_finish_output_io' &&
+              (name === resultFile || name === interruptionFile))
+          ) {
+            faults.push(
+              name === resultFile
+                ? 'failure_result'
+                : name === interruptionFile
+                  ? 'interruption_evidence'
+                  : 'controller_interruption',
+            );
+            throw ioError();
+          }
+          return (write as any)(file, ...args);
+        },
+      );
+      vi.spyOn(fs, 'readFileSync').mockImplementation(
+        (file: any, ...args: any[]) => {
+          const name = String(file);
+          if (
+            (mode === 'interruption_read' &&
+              name === path.join(directory, 'fixture-snapshot.json')) ||
+            (mode === 'late_finish_output_io' &&
+              name.startsWith(directory + path.sep))
+          ) {
+            faults.push('recovery_output_read');
+            throw ioError();
+          }
+          return (read as any)(file, ...args);
+        },
+      );
+      vi.spyOn(fs, 'appendFileSync').mockImplementation(
+        (file: any, ...args: any[]) => {
+          if (mode === 'sequence_write' && String(file) === sequenceFile) {
+            faults.push('execution_sequence');
+            throw ioError();
+          }
+          return (append as any)(file, ...args);
+        },
+      );
+    };
+    if (mode === 'late_finish_output_io') {
+      controller.onFinished = () => {
+        for (const file of [
+          path.join(directory, 'behavior-finish.json'),
+          ...fs
+            .readdirSync(slots)
+            .filter((n) => n.endsWith('.finish.json'))
+            .map((n) => path.join(slots, n)),
+        ])
+          finishImages[file] = fs.readFileSync(file);
+        installFaults();
+        throw first;
+      };
+    } else
+      controller.startService.mockImplementation(async () => {
+        installFaults();
+        throw first;
+      });
+    const Provider = (await import('../benchmarks/promptfoo/provider.js'))
+      .default;
+    const response = await new Provider().callApi('', context as never);
+    // Restore I/O before inspecting storage; these are transient output failures.
+    vi.restoreAllMocks();
+    expect(response.metadata?.measurementValid).toBe(false);
+    expect(response.metadata?.diagnosticCode).toBe('FIRST_EXECUTION');
+    expect(response.metadata?.persistenceFailures).toEqual(
+      expect.arrayContaining([expect.objectContaining({ code: 'EIO' })]),
+    );
+    expect(JSON.stringify(response.metadata)).not.toContain(
+      'secondary path text',
+    );
+    expect(faults.length).toBeGreaterThan(0);
+    if (mode !== 'sequence_write')
+      expect(
+        fs.readFileSync(sequenceFile, 'utf8').trim().split('\n'),
+      ).toHaveLength(1);
+    if (mode !== 'result_write' && mode !== 'late_finish_output_io')
+      expect(
+        JSON.parse(fs.readFileSync(resultFile, 'utf8')).diagnosticCode,
+      ).toBe('FIRST_EXECUTION');
+    if (mode === 'result_write') expect(fs.existsSync(resultFile)).toBe(false);
+    if (mode === 'interruption_read' || mode === 'interruption_write')
+      expect(fs.existsSync(interruptionFile)).toBe(false);
+    const abort = fs
+      .readdirSync(slots)
+      .find((n) => n.endsWith('.interrupted.json'));
+    if (mode === 'controller_write') expect(abort).toBeUndefined();
+    else {
+      expect(abort).toBeTruthy();
+      expect(
+        verifySigned(path.join(slots, abort!), plan.plan.publicKey),
+      ).toMatchObject({
+        status: 'interrupted',
+        diagnosticCode: 'FIRST_EXECUTION',
+      });
+    }
+    for (const [file, bytes] of Object.entries(finishImages))
+      expect(fs.readFileSync(file)).toEqual(bytes);
+    if (mode === 'late_finish_output_io') {
+      expect(Object.keys(finishImages)).toHaveLength(2);
+      expect(
+        JSON.parse(fs.readFileSync(resultFile, 'utf8')).measurementValid,
+      ).toBe(true);
+      expect(fs.existsSync(interruptionFile)).toBe(false);
+    }
+    if (mode === 'sequence_write') {
+      expect(() => writeAssessmentInputs(run, response)).toThrow();
+    } else {
+      const assessment = writeAssessmentInputs(run, response);
+      expect(assessment.results[0].measurementValid).toBe(false);
+    }
+    const state = await validateBehaviorPlan(plan.file);
+    expect(state.offlineMechanismVerified).toBe(false);
+    expect(state.agentBehaviorRepairVerified).toBe(false);
+    expect(state.status).not.toBe('simulated_resolved');
+  });
+});
+
+test('direct admitted attempt rethrows the exact first error after multiple recovery faults', async () => {
+  const { run, plan } = await scenario();
+  const directory = path.join(run, 'promptfoo-0001');
+  const launch = JSON.parse(
+    fs.readFileSync(path.join(run, 'behavior-launch.json'), 'utf8'),
+  );
+  const candidate = JSON.parse(
+    fs.readFileSync(path.join(run, 'candidates.json'), 'utf8'),
+  )[0];
+  const testCase = loadBusinessCases('dev').find((row) => row.id === 'pc-07')!;
+  const profile = loadProfileVariant('strict-json');
+  const first = new Error('direct_first_failure');
+  const write = fs.writeFileSync.bind(fs);
+  controller.startService.mockImplementation(async () => {
+    vi.spyOn(fs, 'writeFileSync').mockImplementation(
+      (file: any, ...args: any[]) => {
+        if (
+          [
+            path.join(directory, 'result.json'),
+            path.join(directory, 'interruption.json'),
+          ].includes(String(file))
+        )
+          throw Object.assign(new Error('secondary_failure'), { code: 'EIO' });
+        return (write as any)(file, ...args);
+      },
+    );
+    throw first;
+  });
+  const { attempt, createAttemptContext } =
+    await import('../benchmarks/lib/attempt.js');
+  const recordSequence = vi.fn(() => {
+    throw Object.assign(new Error('secondary_sequence_failure'), {
+      code: 'EIO',
+    });
+  });
+  const invocation: import('../benchmarks/lib/attempt-outcome.js').AttemptInvocation =
+    { owned: false, recordSequence };
+  await expect(
+    attempt(
+      candidate,
+      testCase,
+      directory,
+      [candidate],
+      createAttemptContext({
+        repository: process.cwd(),
+        pinnedImage: imageA,
+        timeoutMs: 180000,
+        expectedRuntimeSourceHash: runtimeSourceHash(process.cwd()),
+        behaviorLaunch: launch,
+      }),
+      1,
+      {
+        id: profile.id,
+        profile: profile.profile,
+        definitionHash: profile.definitionHash,
+      },
+      invocation,
+    ),
+  ).rejects.toBe(first);
+  vi.restoreAllMocks();
+  expect(invocation.result?.diagnosticCode).toBe('direct_first_failure');
+  expect(invocation.result?.persistenceFailures).toHaveLength(3);
+  expect(recordSequence).toHaveBeenCalledOnce();
+  const file = fs
+    .readdirSync(path.join(launch.controllerDirectory, 'slots'))
+    .find((n) => n.endsWith('.interrupted.json'))!;
+  expect(
+    verifySigned(
+      path.join(launch.controllerDirectory, 'slots', file),
+      plan.plan.publicKey,
+    ).diagnosticCode,
+  ).toBe('direct_first_failure');
 });
