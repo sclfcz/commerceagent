@@ -1,6 +1,12 @@
 import {
+  type AttemptInvocation,
+  failedAttemptResult,
+  readCandidateResult,
+} from './attempt-outcome.js';
+import {
   beginBehaviorAttempt,
   finishBehaviorAttempt,
+  interruptBehaviorAttempt,
   type BehaviorLaunch,
   behaviorRunRegistered,
 } from './behavior-execution.js';
@@ -160,25 +166,112 @@ export async function attempt(
     profile: Record<string, any>;
     definitionHash: string;
   },
+  invocation: AttemptInvocation = { owned: false },
 ) {
-  const { repository, pinnedImage, timeoutMs, freshStates } = context;
+  let owned = false;
+  invocation.owned = false;
+  delete invocation.result;
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   if (!context.behaviorLaunch && behaviorRunRegistered(path.dirname(directory)))
     throw new Error('behavior_launch_missing');
-  if (context.behaviorLaunch)
-    beginBehaviorAttempt(
-      context.behaviorLaunch,
+  // Only successful admission grants write authority: rejected calls have no
+  // authority to read/write the other attempt's evidence or execution sequence.
+  try {
+    if (context.behaviorLaunch) {
+      beginBehaviorAttempt(
+        context.behaviorLaunch,
+        directory,
+        {
+          caseId: test.id,
+          repetition,
+          candidateHash: candidateIdentity(
+            candidate as unknown as Record<string, unknown>,
+          ),
+          profileHash: hash(profileSelection?.profile ?? {}),
+        },
+        context.pinnedImage,
+        () => {
+          owned = invocation.owned = true;
+        },
+      );
+    } else owned = invocation.owned = true;
+    const result = await executeOwnedAttempt(
+      candidate,
+      test,
       directory,
-      {
-        caseId: test.id,
-        repetition,
-        candidateHash: candidateIdentity(
-          candidate as unknown as Record<string, unknown>,
-        ),
-        profileHash: hash(profileSelection?.profile ?? {}),
-      },
-      pinnedImage,
+      candidates,
+      context,
+      repetition,
+      profileSelection,
     );
+    const completed = persistAttemptResult(directory, result, repetition);
+    invocation.result = completed;
+    invocation.recordSequence?.();
+    if (context.behaviorLaunch)
+      finishBehaviorAttempt(context.behaviorLaunch, directory);
+    return completed;
+  } catch (error) {
+    if (owned) {
+      const previous = readCandidateResult(directory);
+      const failure =
+        error instanceof ContextFailure
+          ? 'context_mismatch'
+          : error instanceof CollectionFailure || previous
+            ? 'collection_incomplete'
+            : 'environment';
+      const result = failedAttemptResult({
+        candidate: candidate.alias,
+        caseId: test.id,
+        profileVariant: profileSelection?.id ?? 'default',
+        repetition,
+        test,
+        image: context.pinnedImage,
+        failure,
+        error,
+        previous,
+      });
+      invocation.result = result;
+      // Keep the first real failure, including when sequence/finish persistence
+      // or another cleanup step also fails. A signed success is never edited.
+      privateJson(path.join(directory, 'result.json'), result);
+      persistInterruptionEvidence({
+        directory,
+        candidate: candidate.alias,
+        caseId: test.id,
+        failure,
+        stage: (error as any)?.attemptStage ?? 'result_or_finish_commit',
+        turnObserved: failure === 'collection_incomplete',
+        error,
+      });
+      try {
+        invocation.recordSequence?.();
+      } catch {
+        /* The failure remains visible in the owned result/start. */
+      }
+      try {
+        if (context.behaviorLaunch)
+          interruptBehaviorAttempt(context.behaviorLaunch, directory);
+      } catch {
+        /* Missing/invalid finish or artifact hashes cannot validate as success. */
+      }
+    }
+    throw error;
+  }
+}
+async function executeOwnedAttempt(
+  candidate: Candidate,
+  test: SpikeCase | BusinessCase,
+  directory: string,
+  candidates: Candidate[],
+  context: AttemptContext,
+  repetition: number,
+  profileSelection?: {
+    id: string;
+    profile: Record<string, any>;
+    definitionHash: string;
+  },
+) {
+  const { repository, pinnedImage, timeoutMs, freshStates } = context;
   const sourceHash = runtimeSourceHash(repository);
   if (sourceHash !== context.expectedRuntimeSourceHash)
     throw new ContextFailure();
@@ -217,6 +310,7 @@ export async function attempt(
   let service: Awaited<ReturnType<typeof startService>> | null = null;
   let turnObserved = false;
   let stage = 'service_start';
+  let candidateResult: Record<string, unknown> | null = null;
   let interrupted: {
     failure: 'environment' | 'context_mismatch' | 'collection_incomplete';
     error: unknown;
@@ -579,7 +673,8 @@ export async function attempt(
       business: business.checks,
     };
     stage = 'result_persist';
-    return persistAttemptResult(directory, result, repetition);
+    privateJson(path.join(directory, 'result.candidate.json'), result);
+    candidateResult = result;
   } catch (error) {
     interrupted = {
       failure:
@@ -590,34 +685,44 @@ export async function attempt(
             : 'environment',
       error,
     };
-    if (error instanceof ContextFailure) throw error;
-    if (turnObserved) throw new CollectionFailure();
-    throw error;
   } finally {
-    try {
-      if (service) await stopService(service.child);
-    } finally {
+    const cleanup = async (name: string, call: () => unknown) => {
       try {
-        if (isBusinessCase)
-          privateJson(
-            path.join(directory, 'fixture-state.json'),
-            fixture.state,
-          );
-        await fixture.close();
-      } finally {
-        if (context.behaviorLaunch && !interrupted)
-          finishBehaviorAttempt(context.behaviorLaunch, directory);
-        if (interrupted)
-          persistInterruptionEvidence({
-            directory,
-            candidate: candidate.alias,
-            caseId: test.id,
-            failure: interrupted.failure,
-            stage,
-            turnObserved,
-            error: interrupted.error,
-          });
+        await call();
+      } catch (error) {
+        // The first error is authoritative; later cleanup failures never mask it.
+        if (!interrupted) {
+          stage = name;
+          interrupted = {
+            failure: turnObserved ? 'collection_incomplete' : 'environment',
+            error,
+          };
+        }
       }
-    }
+    };
+    await cleanup('service_stop', async () => {
+      if (service) await stopService(service.child);
+    });
+    await cleanup('fixture_state_persist', () => {
+      if (isBusinessCase)
+        privateJson(path.join(directory, 'fixture-state.json'), fixture.state);
+    });
+    await cleanup('fixture_close', () => fixture.close());
   }
+  if (interrupted) {
+    const failure = interrupted as { failure: string; error: unknown };
+    const error =
+      failure.error instanceof ContextFailure
+        ? failure.error
+        : turnObserved
+          ? new CollectionFailure('attempt_collection_failed', {
+              cause: failure.error,
+            })
+          : failure.error;
+    if (error && typeof error === 'object')
+      Object.assign(error, { attemptStage: stage });
+    throw error;
+  }
+  if (!candidateResult) throw new CollectionFailure('attempt_result_missing');
+  return candidateResult;
 }

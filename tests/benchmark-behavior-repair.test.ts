@@ -609,47 +609,53 @@ test('all manual evidence references must verify, including after the binding ci
   expect(result.manualVerified).toBe(false);
 });
 
-test('one closed repair cannot complete a batch containing another unresolved failure', async () => {
-  const { original, plan } = await setup(1, 'agent_profile', 'format', [
-    'pc-07',
-    'pc-08',
-  ]);
-  await attach(plan);
-  const checked = await validateBehaviorPlan(plan.file);
-  expect(checked.report.eligible).toBe(true);
-  original.write('human.json', {
-    planHash: plan.plan.planHash,
-    validationHash: checked.report.validationHash,
-    closureScope: 'deterministic_contract_only',
-    requiresSemanticJudgment: false,
-    reviewer: 'synthetic',
-    rationale: 'Only one original failure reviewed.',
-    evidence: [
-      {
-        artifact: path.relative(original.root, checked.file),
-        sha256: shaFile(checked.file),
-        pointer: '/validationHash',
-      },
-    ],
-  });
-  expect((await validateBehaviorPlan(plan.file, 'human.json')).status).toBe(
-    'simulated_resolved',
-  );
-  const status = await behaviorRepairStatus(original.root, {
-    [plan.plan.planHash]: 'human.json',
-  });
-  expect(status).toMatchObject({
-    simulatedClosedItems: 1,
-    mechanismComplete: false,
-    agentBehaviorRepairVerified: false,
-  });
-  const report = await reviewFailures(original.root, {
-    adjudicationsFile: 'confirmed.json',
-    behaviorReviews: { [plan.plan.planHash]: 'human.json' },
-  });
-  expect(report.report.behaviorRepairClosure).toMatchObject({
-    mechanismComplete: false,
-    complete: false,
+describe('one closed repair cannot complete a batch containing another unresolved failure fixture', () => {
+  let original: Awaited<ReturnType<typeof setup>>['original'];
+  let plan: Awaited<ReturnType<typeof setup>>['plan'];
+  beforeEach(async () => {
+    ({ original, plan } = await setup(1, 'agent_profile', 'format', [
+      'pc-07',
+      'pc-08',
+    ]));
+    await attach(plan);
+  }, 5000);
+  test('one closed repair cannot complete a batch containing another unresolved failure', async () => {
+    const checked = await validateBehaviorPlan(plan.file);
+    expect(checked.report.eligible).toBe(true);
+    original.write('human.json', {
+      planHash: plan.plan.planHash,
+      validationHash: checked.report.validationHash,
+      closureScope: 'deterministic_contract_only',
+      requiresSemanticJudgment: false,
+      reviewer: 'synthetic',
+      rationale: 'Only one original failure reviewed.',
+      evidence: [
+        {
+          artifact: path.relative(original.root, checked.file),
+          sha256: shaFile(checked.file),
+          pointer: '/validationHash',
+        },
+      ],
+    });
+    expect((await validateBehaviorPlan(plan.file, 'human.json')).status).toBe(
+      'simulated_resolved',
+    );
+    const status = await behaviorRepairStatus(original.root, {
+      [plan.plan.planHash]: 'human.json',
+    });
+    expect(status).toMatchObject({
+      simulatedClosedItems: 1,
+      mechanismComplete: false,
+      agentBehaviorRepairVerified: false,
+    });
+    const report = await reviewFailures(original.root, {
+      adjudicationsFile: 'confirmed.json',
+      behaviorReviews: { [plan.plan.planHash]: 'human.json' },
+    });
+    expect(report.report.behaviorRepairClosure).toMatchObject({
+      mechanismComplete: false,
+      complete: false,
+    });
   });
 });
 
@@ -808,39 +814,45 @@ test('R1 concurrent controller consumers of the same slot admit exactly one atte
   expect(admitted.filter(Boolean)).toHaveLength(1);
 });
 
-test('R3 no-argument verify/status/report revalidates and retains a prior manual close', async () => {
-  const { original, plan } = await setup();
-  await attach(plan);
-  const checked = await validateBehaviorPlan(plan.file);
-  original.write('human.json', {
-    planHash: plan.plan.planHash,
-    validationHash: checked.report.validationHash,
-    closureScope: 'deterministic_contract_only',
-    requiresSemanticJudgment: false,
-    reviewer: 'synthetic',
-    rationale: 'Persistent review basis, simulation only.',
-    evidence: [
-      {
-        artifact: path.relative(original.root, checked.file),
-        sha256: shaFile(checked.file),
-        pointer: '/validationHash',
-      },
-    ],
-  });
-  expect((await validateBehaviorPlan(plan.file, 'human.json')).status).toBe(
-    'simulated_resolved',
-  );
-  expect((await validateBehaviorPlan(plan.file)).status).toBe(
-    'simulated_resolved',
-  );
-  expect((await behaviorRepairStatus(original.root)).simulatedClosedItems).toBe(
-    1,
-  );
-  const report = await reviewFailures(original.root);
-  expect(report.report.behaviorRepairClosure).toMatchObject({
-    simulatedClosedItems: 1,
-    mechanismComplete: true,
-    complete: false,
+describe('R3 no-argument verify/status/report revalidates and retains a prior manual close fixture', () => {
+  let original: Awaited<ReturnType<typeof setup>>['original'];
+  let plan: Awaited<ReturnType<typeof setup>>['plan'];
+  beforeEach(async () => {
+    ({ original, plan } = await setup());
+    await attach(plan);
+  }, 5000);
+  test('R3 no-argument verify/status/report revalidates and retains a prior manual close', async () => {
+    const checked = await validateBehaviorPlan(plan.file);
+    original.write('human.json', {
+      planHash: plan.plan.planHash,
+      validationHash: checked.report.validationHash,
+      closureScope: 'deterministic_contract_only',
+      requiresSemanticJudgment: false,
+      reviewer: 'synthetic',
+      rationale: 'Persistent review basis, simulation only.',
+      evidence: [
+        {
+          artifact: path.relative(original.root, checked.file),
+          sha256: shaFile(checked.file),
+          pointer: '/validationHash',
+        },
+      ],
+    });
+    expect((await validateBehaviorPlan(plan.file, 'human.json')).status).toBe(
+      'simulated_resolved',
+    );
+    expect((await validateBehaviorPlan(plan.file)).status).toBe(
+      'simulated_resolved',
+    );
+    expect(
+      (await behaviorRepairStatus(original.root)).simulatedClosedItems,
+    ).toBe(1);
+    const report = await reviewFailures(original.root);
+    expect(report.report.behaviorRepairClosure).toMatchObject({
+      simulatedClosedItems: 1,
+      mechanismComplete: true,
+      complete: false,
+    });
   });
 });
 

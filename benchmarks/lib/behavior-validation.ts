@@ -177,6 +177,8 @@ export async function validateBehaviorPlan(
     if (!fs.existsSync(slotDirectory))
       throw new Error('behavior_slot_registry_missing');
     const slotFiles = fs.readdirSync(slotDirectory).sort();
+    if (slotFiles.some((name) => name.endsWith('.interrupted.json')))
+      throw new Error('behavior_attempt_interrupted');
     const expectedSlots = launch.matrix
       .flatMap((row: any) => [
         `${behaviorSlotId(launch as any, row.caseId, row.repetition)}.start.json`,

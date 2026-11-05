@@ -551,3 +551,9 @@ npm run bench:review -- "$ORIGINAL_RUN" --adjudications confirmed.json \
 来源分别为 `synthetic_fixture`、`local_fake_model`、`real_provider`。前两者只会得到 `simulated_resolved` 和离线机制状态，`agentBehaviorRepairVerified=false`；真实来源必须有当前有效的新执行及人工复核才可得到限定范围的 resolved。`failureRepairClosure` 仍描述旧 evaluator regrade，新增 `behaviorRepairClosure` 独立报告逐项与整批状态，不把旧失败改成通过。依赖语义结论但无独立证据的复核保持 open。
 
 本机完整假模型集成入口为 `npm run bench:behavior-selftest`：只使用已有 dev case，在真实 Container/API/SDK/fixture 链路中生成原失败与修复后新执行，随后经过独立复评、复核和报告。假服务按可见 Profile 内容脚本化返回，验证的是管线及绑定，不能解释为真实模型效果。Docker 必须已恢复且先从当前源码构建 Runner，使用 `BENCH_CONTAINER_IMAGE` 指定同一镜像；该入口不读取实际 holdout，不调用真实 Provider/Judge。
+
+### 行为执行结束与写入归属（基线 02625ab 的定向修正，待独立复核）
+
+行为执行通过实际槽位准入取得本次调用的写入权，不以 result.json 是否存在判断。被拒绝的重复调用不得读写原执行的结果、trace、完成证明或追加其执行序列；矩阵序号由签名计划派生，不因拒绝调用漂移。原执行自身失败仍保存第一失败原因及 interruption，后续清理错误不能遮盖它。
+
+result.candidate.json 只保留清理前的候选结果，不能作最终成功或关闭依据。service 停止、fixture 状态保存/关闭都成功后，才提交 result.json 和本次执行序列，最后登记 finish；实际 service 在读取持久 usage 前已停止。任一步失败均为测量失败。若登记已经写入但随后抛错，保留旧签名证明，追加签名 interrupted 记录及绑定当前原始文件的 interruption，不编辑旧证明；验证时 interruption 优先，不能关闭。独立复评即使见到完整 trace 也检查 interruption，不能沿用候选成功。缺失或损坏的结束证据仍不合格。此规则不取消已消费槽位；需要重跑仍须 successor plan。

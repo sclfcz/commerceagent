@@ -277,10 +277,12 @@ export function beginBehaviorAttempt(
     profileHash: string;
   },
   actualImage: string,
+  onAcquired?: () => void,
 ) {
   if (fs.readdirSync(directory).length)
     throw new Error('behavior_attempt_launch_mismatch');
   const start = consumeBehaviorSlot(launch, directory, subject, actualImage);
+  onAcquired?.();
   // Copy the exact controller-signed start; loss of this mirror cannot release it.
   immutableJson(
     path.join(directory, 'behavior-start.json'),
@@ -313,16 +315,48 @@ export function finishBehaviorAttempt(
     repairVersion: launch.repairVersion,
     artifacts: artifactsIdentity(directory),
   };
+  // The output proof is prepared first. The controller finish is the final
+  // commit step; cleanup and sequence persistence have already succeeded.
+  signedRecord(
+    path.join(directory, 'behavior-finish.json'),
+    finished,
+    launch.keyDirectory,
+  );
   signedRecord(
     behaviorSlotFile(launch, start.caseId, start.repetition, 'finish'),
     finished,
     launch.keyDirectory,
   );
-  immutableJson(
-    path.join(directory, 'behavior-finish.json'),
-    readJson(
-      behaviorSlotFile(launch, start.caseId, start.repetition, 'finish'),
+}
+export function interruptBehaviorAttempt(
+  launch: BehaviorLaunch,
+  directory: string,
+) {
+  const start = verifySigned(
+    path.join(directory, 'behavior-start.json'),
+    launch.publicKey,
+  );
+  const durable = verifySigned(
+    behaviorSlotFile(launch, start.caseId, start.repetition, 'start'),
+    launch.publicKey,
+  );
+  if (hash(start) !== hash(durable))
+    throw new Error('behavior_slot_start_mismatch');
+  // An interruption dominates even a finish whose persistence threw late.
+  // Never rewrite an already signed finish proof.
+  signedRecord(
+    path.join(
+      launch.controllerDirectory,
+      'slots',
+      start.slotId + '.interrupted.json',
     ),
+    {
+      ...start,
+      status: 'interrupted',
+      resultHash: shaFile(path.join(directory, 'result.json')),
+      interruptionHash: shaFile(path.join(directory, 'interruption.json')),
+    },
+    launch.keyDirectory,
   );
 }
 export function rawExecutionIdentity(runDirectory: string, index: number) {

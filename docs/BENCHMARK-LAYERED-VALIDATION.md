@@ -259,3 +259,38 @@ BENCH_CONTAINER_IMAGE=commerceagent-behavior-validation:local \
 真实 Provider/Judge 调用和实际 holdout 访问均为 0。签名私钥不挂入 Runner、不进入备份；控制器签名登记及本地合成执行证据单独归档，历史备份不覆盖。选型规则、原工作树个人材料和已验收分支不变；不推送、不合并。提交后冻结，等待独立复核，不宣称独立验收通过。
 
 本次工程检查实际结果：`npm run bench:typecheck`、`make typecheck`、`make build`、`npm run format:changed`、全部本次文件显式 Prettier 检查、`npm run docs:check`、`git diff --check` 均 exit=0；构建保留既有前端分包体积警告。工程检查通过不取消上述集中回归 exit=1 的缺口。完整命令、时间、退出码及源码 hash 分别保存在持久归档的 `engineering-results.json` 与 `final-source-manifest.json`。
+
+## provider 写入归属与集中超时收尾（2026-11-05，基线 02625ab，待独立复核）
+
+冻结基线为 02625abfd4212af2ad36f0af97a911f657006d25，仍在 codex/benchmark-behavior-rerun 的原隔离工作树。此前集中 213/215 及全部原失败日志保留，不覆盖为通过。本轮不推进新功能，不改选型规则、不推送或合并。
+
+### 缺陷修正与反例
+
+原 provider 以磁盘 result 是否存在决定失败写入，拒绝调用仍会追加执行序列；原 attempt 在 finally 中即使清理抛错仍能签 finish。现以原子准入产生的本调用所有权控制写入；候选结果另存，成功完成包含服务停止、fixture 状态/关闭、最终结果和序列保存、finish 登记。保留第一错误 cause 和安全 diagnosticCode。晚期登记错误追加签名 interrupted，其当前状态优先于保留的旧 finish；旧签名不编辑，槽位不释放。完整证据的独立复评同样校验 interruption。
+
+新增 5 项反例均走实际 provider/attempt/控制器和独立复评：service 停止失败；候选成功后 fixture 关闭失败；finish 写入前失败；finish 写入后抛错；两个独立 provider 重入同一目录，被拒绝者不改变目录文件 hash/序列，原调用随后真实失败且原诊断保留。模型/service I/O 使用 dev 标准执行重放和故障注入，评测、持久化、准入与独立复评未 mock 成通过；它们不证明真实模型效果。首次新增回归失败因合成夹具缺工具 StreamEvent，被逐轮证据门槛拦下；补足与返回对应的 start/result 事件，未放宽门槛。
+
+### 两项超时的实际分阶段诊断
+
+两项最初分别定向执行 1 次，均通过，但控制台未保存计时；为取得计时而各补 1 次、改为直接记录 JSONL，不以这些定向结果替代集中结果。原测试副本、日志和阶段计时保留，不进入实现源码。
+
+| 场景                 | 原 fixture | 原归因 report |  plan | attach（包含自身 fixture） | verify          | status/report                      |       复评调用 | 结果                            |
+| -------------------- | ---------: | ------------: | ----: | -------------------------: | --------------- | ---------------------------------- | -------------: | ------------------------------- |
+| 部分关闭不能完成整批 |     3143ms |         190ms | 545ms |     452ms（fixture 313ms） | 235、263ms      | 进入 status 后超时，未完成后两阶段 | 截至中断 18 次 | 测试主体 5230ms，原 5000ms 超时 |
+| 无参数保持关闭       |      670ms |         132ms | 346ms |     643ms（fixture 337ms） | 378、288、302ms | status 416ms、report 558ms         |          26 次 | 主体 3.75 秒，通过              |
+
+这些数字含嵌套，不应直接相加。已证明单个测试主体叠加了昂贵的 fixture/计划/执行准备和多次独立查询，没有证据把根因写为系统负载。只把这两项每次全新建立原失败、计划、attach 的准备放入显式 beforeEach；hook 明确 5000ms，测试主体仍默认 5000ms。全部原场景、关闭/状态/report 断言保留，不共享跨测试证据、不缓存生产复评、不调整评分标准。R5 的全面优化延期。
+
+### 最终集中与 Container 集成
+
+最终一次命令是上一节原 15 文件集中命令，再加 tests/benchmark-interruption.test.ts；固定 --maxWorkers=1。原 215 项全部保留，新增 provider 5 项，另加入受影响 interruption 的既有 2 项，实际 **16 文件、222 通过、0 失败、0 跳过，82.83 秒，exit=0**。完整命令为本机 concentrated-command.txt（结果日志 concentrated-formatted.log）；源码 hash 保存于 tested-formatted-source-manifest.json。此前定向的 47/48、11/11 和计时诊断分别保留，不合并计数。没有运行完整 make test 或无关剩余大套件。
+
+Docker 29.5.2；Runner 镜像 sha256:a3b3a2c3e11374f752fc2fdbcb406f6618e520d49f1221dc248a6868058f7c60，当前 66 个构建上下文文件与镜像构建清单全部匹配，本轮未改产品/Runner 源码，无需重建。最终机制代码执行命令为 BENCH_CONTAINER_IMAGE=commerceagent-behavior-validation:local node --import tsx benchmarks/scripts/behavior-selftest.ts，exit=0，30 次本机假模型请求。实际执行入口→Container/API/SDK→fixture→采集→独立复评→行为验证→人工模拟关闭→报告全部经过。原失败保留；目标与回归各 2 次共 4 次新执行，4/4 测量有效、业务通过。无参数 verify=simulated_resolved，status/report 各 1 项模拟关闭，mechanismComplete=true，agentBehaviorRepairVerified=false。
+
+集成证据位于 /private/var/folders/qg/xws_10z567gdvpg8qycr16nm0000gn/T/commerce-behavior-selftest-TWpPm8。本次另核验 4 组签名/控制器槽位与原始文件 hash、实际镜像、新旧分类型身份、原失败和人工复核引用/快照；当前 policyRevision 匹配。集中回归与集成对应相同最终机制源码，之后只补文档/验证记录。工程检查、持久备份清单和最终 SHA 以交付回执为准；不是外部独立验收。
+
+本轮真实模型/Judge 调用及实际 holdout 读取/运行均为 0。私钥不进入 Runner 或备份。原个人材料、.gitignore、CLAUDE.md 及选型规则未改；R5、真实校准和其他阶段不启动。提交冻结后交回独立复核，不自行宣称验收通过。
+
+版本记录：首次集中 222 项通过为 82.46 秒、首次集成根目录后缀 2scaAB；随后 format:changed 改变了新增 attempt-outcome.ts 的字面 hash，虽逻辑不变，policyRevision 也改变。保留这两份旧成功记录；格式固定后的相同最终源码重新集中执行 222 项通过（82.83 秒），并完成 TWpPm8 的完整集成（30 次本机请求、exit=0）。两轮计数不相加，最终记录以后者为准。
+
+最终工程检查：格式固定后 benchmark 与项目 typecheck、make build 全部 exit=0；format:changed、全部改动/新增文件显式 Prettier、文档检查和 git diff --check 均通过，最后文档补记也单独检查。构建仅保留 Node DEP0205 弃用及前端分包体积警告。实现者自审以本机 OCR preview/rule 覆盖 6 个代码文件（0 跳过），测试/文档另检；未请求外部模型，不称独立审查。

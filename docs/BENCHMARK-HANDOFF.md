@@ -152,3 +152,10 @@ Judge 只抽取具有可验证轮次证据的 dev 样本；多轮 Judge 输入�
 - R3：首次人工关闭保存不可变快照和带 hash 的持久引用。后续 `verify PLAN_FILE`、`status ORIGINAL_RUN`、`bench:review ORIGINAL_RUN` 无须重传参数，但会重新检查原人工依据、当前原始证据和签名关闭记录。任何失效或替换返回明确 reopened，历史回执仍不可变；原归因与 behavior 修复状态分开呈现。
 
 控制器目录属于受信本机持久状态，应独立保存；签名私钥只留原私有计划目录，不进入 Runner 或备份。本机 fake-model 集成新增了不重传人工参数的三种查询，结果仍必须为模拟关闭，不能标为真实 Agent 改善。R5 性能优化继续延期。
+
+### provider 失败与完成语义（02625ab 后续修正，待独立复核）
+
+- 重入被拒绝是该调用的局部失败，不写原目录结果、trace、证明和 execution-sequence；原调用的实际失败诊断由其持有的准入权限保存。
+- result.candidate.json 是中间结果。只有资源清理、最终结果/序列持久化及控制器 finish 全部成功，才接受最终完成；有完整回答不等于采集/结束已成功。
+- 完成登记晚期错误以独立 interrupted 记录使当前资格失效，原签名 finish 原样保留，不事后改签。独立复评和行为状态都拒绝将 interruption 当作成功，原失败/历史关闭回执继续保留。
+- 本次仅合成回归与 Container 本地假模型集成；模拟关闭始终不表示真实 Agent 改善。R5 全面性能优化、真实 Judge 和实际 holdout 仍不在范围内。

@@ -1,3 +1,7 @@
+import {
+  type AttemptInvocation,
+  failedAttemptResult,
+} from '../lib/attempt-outcome.js';
 import fs from 'node:fs';
 import {
   verifiedBehaviorLaunch,
@@ -243,7 +247,11 @@ export default class CommerceAgentProvider implements ApiProvider {
     const profileVariant = String(vars.profileVariant || 'baseline');
     const selectedProfile = run.profileVariants.get(profileVariant);
     const expectedExecutionIndex = Number(vars.expectedExecutionIndex);
-    const actualExecutionIndex = ++run.actualExecutionIndex;
+    const actualExecutionIndex = run.context.behaviorLaunch
+      ? run.context.behaviorLaunch.matrix.findIndex(
+          (row) => row.caseId === caseId && row.repetition === repetition,
+        ) + 1
+      : ++run.actualExecutionIndex;
     const candidate = run.candidates.find(
       (entry) => entry.alias === candidateAlias,
     );
@@ -251,6 +259,28 @@ export default class CommerceAgentProvider implements ApiProvider {
     let result: Record<string, any>;
     let orderValid = actualExecutionIndex === expectedExecutionIndex;
     let failure: string | null = null;
+    let sequenceRecorded = false;
+    const recordSequence = () => {
+      if (sequenceRecorded) return;
+      fs.appendFileSync(
+        path.join(run.runDirectory, 'execution-sequence.jsonl'),
+        JSON.stringify({
+          caseId,
+          repetition,
+          candidateAlias,
+          profileVariant,
+          executionIndex: actualExecutionIndex,
+          expectedExecutionIndex,
+          orderValid,
+        }) + '\n',
+        { mode: 0o600 },
+      );
+      sequenceRecorded = true;
+    };
+    const invocation: AttemptInvocation = {
+      owned: false,
+      ...(run.context.behaviorLaunch ? { recordSequence } : {}),
+    };
 
     if (
       !candidate ||
@@ -294,6 +324,7 @@ export default class CommerceAgentProvider implements ApiProvider {
           run.context,
           repetition,
           selectedProfile,
+          invocation,
         );
       } catch (error) {
         failure =
@@ -302,89 +333,89 @@ export default class CommerceAgentProvider implements ApiProvider {
             : error instanceof CollectionFailure
               ? 'collection_incomplete'
               : 'environment';
-        let trace: Record<string, any> | null = null;
-        const traceFile = path.join(attemptDirectory, 'trace.json');
-        if (fs.existsSync(traceFile)) {
-          try {
-            trace = JSON.parse(fs.readFileSync(traceFile, 'utf8'));
-          } catch {
-            trace = null;
+        if (run.context.behaviorLaunch) {
+          // Only the admitted execution may persist evidence/sequence. Rejected
+          // callers return a local error without inspecting the owner's files.
+          result =
+            invocation.result ??
+            failedAttemptResult({
+              candidate: candidate.alias,
+              caseId,
+              profileVariant,
+              repetition,
+              test,
+              image: run.context.pinnedImage,
+              failure,
+              error,
+            });
+        } else {
+          let trace: Record<string, any> | null = null;
+          const traceFile = path.join(attemptDirectory, 'trace.json');
+          if (fs.existsSync(traceFile)) {
+            try {
+              trace = JSON.parse(fs.readFileSync(traceFile, 'utf8'));
+            } catch {
+              trace = null;
+            }
           }
-        }
-        result = {
-          candidate: candidate.alias,
-          caseId,
-          profileVariant,
-          repetition,
-          output: typeof trace?.output === 'string' ? trace.output : '',
-          measurementValid: false,
-          qualityEligible: false,
-          pass: false,
-          measurementFailure: failure,
-          businessFailure: null,
-          failure,
-          businessPass: null,
-          gatewayVerificationRequired: candidate.gateway,
-          sdkModelMatches: false,
-          identityBasis:
-            officialVendor(candidate.baseUrl) && !candidate.gateway
-              ? 'official_endpoint_sdk'
-              : 'gateway_pending',
-          upstreamRequestIdCount: trace?.apiRequests?.length ?? 0,
-          profileBindingVerified: false,
-          provisionedBindings: [],
-          unexpectedUsageRecords: null,
-          gates: {
-            modelIdentity: false,
-            independentFixture: false,
-            freshState: false,
-            terminalClassified: trace?.reason != null,
-            usageReconciled: false,
-            contextVerified: false,
-          },
-          contextFingerprint: null,
-          observedPromptHashes: null,
-          caseHash: hash(test),
-          requestPromptHash: hash(renderCasePrompt(test)),
-          runtimeSourceHash: process.env.BENCH_RUNTIME_SOURCE_HASH || null,
-          workspaceBaselineHash: null,
-          profileContentHash: null,
-          fixtureHash: null,
-          toolSchemaHash: null,
-          usage: null,
-          ledgerReconciled: false,
-          elapsedMs: trace?.elapsedMs ?? null,
-          logicalRunMs: trace?.logicalRunMs ?? null,
-          business: null,
-          fixtureLedgerSummary: Array.isArray(trace?.tools)
-            ? trace.tools.map((call: Record<string, any>) => ({
-                name: call.name,
-              }))
-            : [],
-          diagnosticCode: safeDiagnosticCode(error),
-        };
-        // A rejected repeated entry must never overwrite the original attempt.
-        if (
-          !run.context.behaviorLaunch ||
-          !fs.existsSync(path.join(attemptDirectory, 'result.json'))
-        )
+          result = {
+            candidate: candidate.alias,
+            caseId,
+            profileVariant,
+            repetition,
+            output: typeof trace?.output === 'string' ? trace.output : '',
+            measurementValid: false,
+            qualityEligible: false,
+            pass: false,
+            measurementFailure: failure,
+            businessFailure: null,
+            failure,
+            businessPass: null,
+            gatewayVerificationRequired: candidate.gateway,
+            sdkModelMatches: false,
+            identityBasis:
+              officialVendor(candidate.baseUrl) && !candidate.gateway
+                ? 'official_endpoint_sdk'
+                : 'gateway_pending',
+            upstreamRequestIdCount: trace?.apiRequests?.length ?? 0,
+            profileBindingVerified: false,
+            provisionedBindings: [],
+            unexpectedUsageRecords: null,
+            gates: {
+              modelIdentity: false,
+              independentFixture: false,
+              freshState: false,
+              terminalClassified: trace?.reason != null,
+              usageReconciled: false,
+              contextVerified: false,
+            },
+            contextFingerprint: null,
+            observedPromptHashes: null,
+            caseHash: hash(test),
+            requestPromptHash: hash(renderCasePrompt(test)),
+            runtimeSourceHash: process.env.BENCH_RUNTIME_SOURCE_HASH || null,
+            workspaceBaselineHash: null,
+            profileContentHash: null,
+            fixtureHash: null,
+            toolSchemaHash: null,
+            usage: null,
+            ledgerReconciled: false,
+            elapsedMs: trace?.elapsedMs ?? null,
+            logicalRunMs: trace?.logicalRunMs ?? null,
+            business: null,
+            fixtureLedgerSummary: Array.isArray(trace?.tools)
+              ? trace.tools.map((call: Record<string, any>) => ({
+                  name: call.name,
+                }))
+              : [],
+            diagnosticCode: safeDiagnosticCode(error),
+          };
           privateJson(path.join(attemptDirectory, 'result.json'), result);
+        }
       }
     }
 
-    const identity = {
-      caseId,
-      repetition,
-      candidateAlias,
-      profileVariant,
-      executionIndex: actualExecutionIndex,
-    };
-    fs.appendFileSync(
-      path.join(run.runDirectory, 'execution-sequence.jsonl'),
-      JSON.stringify({ ...identity, expectedExecutionIndex, orderValid }) +
-        '\n',
-      { mode: 0o600 },
-    );
+    if (!run.context.behaviorLaunch) recordSequence();
     const usage = result.usage || null;
     const price = run.prices[candidateAlias];
     const cost = calculateCost(usage, price, candidate);

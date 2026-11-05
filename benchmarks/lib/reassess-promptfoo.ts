@@ -497,6 +497,17 @@ export function reassessPromptfoo(
         ? [fixtureSnapshotFile, fixtureStateFile]
         : []),
     ];
+    const interruptionFile = path.join(attemptDirectory, 'interruption.json');
+    const interruptionPresent = fs.existsSync(interruptionFile);
+    const completionInterruption = interruptionPresent
+      ? verifyInterruptionEvidence({
+          directory: attemptDirectory,
+          candidate: row.candidateAlias,
+          caseId: row.caseId,
+          executionIndex: index,
+        })
+      : null;
+    if (interruptionPresent) sourceFiles.push(interruptionFile);
     const missingEvidence = sourceFiles.some((file) => !fs.existsSync(file));
     const gateway = requiresGatewayAudit(
       candidate.baseUrl,
@@ -704,7 +715,13 @@ export function reassessPromptfoo(
         0 &&
       (!trace.output || folderRows.usage.outputTokens > 0);
     const assessment = assessFromEvidence({
-      transportFailure: trace.failure ?? null,
+      // A full candidate trace does not imply its cleanup/commit succeeded.
+      // Invalid interruption evidence is also never silently treated as success.
+      transportFailure:
+        completionInterruption?.failure ??
+        (interruptionPresent
+          ? 'collection_incomplete'
+          : (trace.failure ?? null)),
       usageComplete,
       scopeIsolated: folderRows.scopeIsolated,
       sdkModelMatches: folderRows.identityVerified,
@@ -783,6 +800,9 @@ export function reassessPromptfoo(
       ...assessment,
       businessPass: business.pass,
       businessChecks: business.checks,
+      ...(interruptionPresent
+        ? { interruptionEvidenceHash: sha256(interruptionFile) }
+        : {}),
       archivedBusinessPass: archivedBusiness?.pass ?? null,
       archivedBusinessChecks: archivedBusiness?.checks ?? null,
       perTurnFixtureEvidence,
