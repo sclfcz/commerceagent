@@ -136,3 +136,11 @@ Judge 只抽取具有可验证轮次证据的 dev 样本；多轮 Judge 输入�
 - 线上失败回流：完成授权、脱敏、人工补全、参考答案与变异自检，再受控进入 dev；完整生产实例和业务效果尚未验证。实际 holdout 保留到独立授权的最终正式运行。
 
 这些事项不属于本轮离线机制验收，无自动执行或放行。当前不生成新 case，不启动 Agent/Judge，不读取实际 holdout，不调整选型规则。
+
+## 行为修复闭环操作补充（待独立复核）
+
+新增 `bench:behavior-repair` 的 `plan / verify / review-template / status`，实际执行仍走 `bench:run --behavior-plan PLAN_FILE`。详见[行为闭环用法](BENCHMARK.md#agent-修复后新执行闭环开发分支待独立复核)。初版限一个原失败、一个身份固定候选、一个修复 Profile、同领域回归；不支持工具实现或未知根因借此关闭，不支持语义判断代替确定性失败。
+
+推荐顺序是：原 dev 证据独立归因 → 人工确认 agent_profile/routing 且保持 open → 提交修复 Profile → 生成不可变计划 → 按计划一次启动完整矩阵 → 验证 → 人工填写绑定验证报告的模板 → 再次验证和汇总。不要为挑成功重跑同一计划；失败需创建带理由且不缩减范围/重复的后继计划。回执、原失败和旧计划均保留。人工模板与 review map 都在原私有结果目录，不能放入仓库或改动实际 holdout。
+
+`agentBehaviorRepairVerified` 仅在 real_provider、身份/测量/确定性矩阵及人工复核全部有效时表示该计划范围的真实行为验证；模拟来源永远为 false。`mechanismComplete` 是离线闭环机制状态，不能代替真实改善。当前本轮只授权离线测试/本地假模型；任何真实 Provider、Judge、生产回流与 holdout 都须单独授权。R5 重复复评性能优化仍延期。

@@ -180,3 +180,54 @@ Skill 实际选择事件采集、Agent 修复后新执行证据接入、真实 J
 本轮 `npm run bench:typecheck`、`make typecheck`、`make build` 均 exit=0；构建仅有既有前端 chunk size 警告。最终文档/格式与 diff 检查通过。没有再次运行上轮 363 文件剩余套件，没有运行完整 `make test`，没有重新执行 Docker 假模型端到端或 dev 全量参考答案/变异自检；本轮新增路径由以上临时合成数据和 dev fixture 回归验证，不将历史 E2E/大套件结果冒充本次验证。
 
 使用本机 `open-code-review-delegate` 的 preview/rule 做实现者静态自审：11 个代码文件逐一检查、0 跳过，另检查 3 个测试文件及 2 个文档。自审发现校准摘要还需绑定当前 Judge report/source/execution 身份，已补保护与反例；不是外部独立审查。实现和定向测试完成后提交修正，再次冻结等待独立复核；不宣称验收通过。持久备份在原目录下新增 `review-fixes-5a001bf/`，原备份不覆盖。
+
+## Agent 修复后新执行闭环验证记录（2026-11-05，待独立复核）
+
+本阶段从干净的 `eda6cc80b29243818c5e9cfe0c800b864f6f1bfe` 创建独立分支 `codex/benchmark-behavior-rerun`，工作树 `/private/tmp/commerceagent-behavior-rerun`。原 `codex/benchmark-layered-eval`、已验收机制提交 `64133fe` 及备份保留。新增范围限行为修复的计划/执行证明/独立验证/人工关闭，不开发 Skill 事件、Judge 校准、线上回流、性能或产品权限。
+
+机制使用既有 `run-promptfoo`、`attempt`、fixture、逐轮/数据库/fresh-state 采集及 `reassessPromptfoo`；不存在新的模型执行器或业务评分器。原 evaluator regrade 保护不移除，行为关闭由独立报告 `behaviorRepairClosure` 表达；原失败仍保持 false。Agent Profile 与 routing 两类可声明修复身份，其他责任模块不得借此入口关闭；routing 支持范围仍受现有 fixture/Skills 测量策略约束，不因此声称支持任意 Skill 的选择事件。
+
+定向回归使用 dev 参考答案/fixture 重放及真实临时 SQLite、原始 trace/账本/context/fresh-state，再经过实际复评与复核入口。模拟原始归因和人工回执明确为合成；其结果是 `simulated_resolved`、`offlineMechanismVerified`，`agentBehaviorRepairVerified` 始终 false。签名证据的安全边界是可信本机控制器，不是恶意宿主机下的远程认证；签名私钥仅留私有执行目录，不进入提交或公开产物。
+
+覆盖反例：旧输出 regrade 不能关闭行为、旧执行改名或复制、同 Session/Turn/nonce 复用、重复次数/回归缺失、一次通过一次失败、挑选成功、Profile/候选/fixture/case/评测器/原始或逐轮证据不匹配、人工引用无效、关闭/验证产物替换、部分关闭和空集合、语义证据不足、后继计划失败/不可缩减覆盖、相同输出但真实新身份、旧单轮明确边界兼容。正常 Profile 修复不会取消原业务断言或安全/工具约束；真实身份资格不因模拟状态被改写。
+
+本轮最终集中命令为原 13 文件组另加 `tests/benchmark-behavior-repair.test.ts`，单 worker、原超时：
+
+```bash
+./node_modules/.bin/vitest run --maxWorkers=1 \
+  tests/benchmark-report-dev.test.ts \
+  tests/benchmark-layered-rubrics.test.ts \
+  tests/benchmark-failure-review-pipeline.test.ts \
+  tests/benchmark-judge-validation.test.ts \
+  tests/benchmark-judge.test.ts \
+  tests/benchmark-turn-evidence.test.ts \
+  tests/benchmark-routing-assessment.test.ts \
+  tests/benchmark-capability-coverage.test.ts \
+  tests/benchmark-failure-review.test.ts \
+  tests/benchmark-failure-attribution.test.ts \
+  tests/benchmark-correctness-real-paths.test.ts \
+  tests/benchmark-acceptance-boundaries.test.ts \
+  tests/benchmark-independent-3eee3480.test.ts \
+  tests/benchmark-behavior-repair.test.ts
+```
+
+实际一次完整运行：14 文件、199 项通过，0 失败、0 跳过，51.69 秒，exit=0；日志 `final-regression-complete.log`。此前 198 项通过是补旧单轮兼容前的中间版本，不能与最终结果相加。首次新夹具因为 runtime_policy 字段顺序不符合已有上下文契约被拦；人工证据引用因 macOS 路径别名失败；均修正测试/绑定，不放宽旧门禁、超时或断言。中间日志保留。本轮没有完整 make test 或无关大套件通过结论。
+
+**完整 Container／本地假模型集成已补齐（2026-11-05）**：用户恢复 Docker 后，引擎为 29.5.2；从当前隔离工作树以 `docker build --progress=plain -f container/Dockerfile -t commerceagent-behavior-validation:local container` 构建专用 Runner。构建使用当前源码上下文/缓存，记录 66 个上下文文件 hash；本次镜像固定为 `sha256:a3b3a2c3e11374f752fc2fdbcb406f6618e520d49f1221dc248a6868058f7c60`。此前 Docker 手动暂停、CLI/UI 无法恢复的日志和备份保留，不改写为成功记录。
+
+实际完整集成命令：
+
+```bash
+BENCH_CONTAINER_IMAGE=commerceagent-behavior-validation:local \
+  node --import tsx benchmarks/scripts/behavior-selftest.ts
+```
+
+该命令在恢复环境后的首次运行 exit=0，通过实际 `run-promptfoo → attempt → Container/API/Claude Agent SDK → 本地脚本服务 + fixture MCP → 原始证据采集 → reassessPromptfoo → 行为修复验证 → review-failures/report`。实际 24 次本地假服务请求；原始 cp-01 为测量有效、格式失败、businessPass=false，原文件仍保留。计划在新执行前声明 strict-json 修复身份、目标 cp-01 与同域/工具的注入回归 cp-09，各 2 次，共 4 次新执行，全部测量有效、业务通过，两个 run 均 invalidRun=false。复核关闭为 `simulated_resolved`，`mechanismComplete=true`、真实 `complete=false`、`agentBehaviorRepairVerified=false`。原失败与修复后 run 分目录保存，没有把旧回答重评成成功。
+
+结束后又核验了启动/结束/关闭签名、全部签名原始证据 hash、逐轮证据及实际 Profile 内容/定义 hash，原 run 与四个新 attempt 的 Session/User/Workspace/Run/Turn/持久消息身份按类型互不复用。身份审计小脚本最初错误地把不同类型但值相同的 turn/message ID 当作复用，修正为与数据契约一致的带类型身份后验证通过；这是审计辅助脚本问题，未修改实现源码或重跑完整集成。
+
+本次集成和此前 14 文件/199 项集中回归对应相同机制源码，逐文件与持久备份比较一致；此次仅恢复依赖链接/环境、构建镜像、更新文档。没有重复已通过的集中套件。结果与原始证据位置保存在本机持久交付清单；其中仅包含本地假服务和模拟复核，不是外部独立验收，也不能证明真实模型改善。
+
+实现者自审使用本机 open-code-review-delegate 的确定性 preview/rule，无外部模型；14 个 reviewable 文件逐一检查，测试及文档另检，不称为独立审查。修复了人工引用短路、关闭/验证产物被替换时的 reopened、后继失败不能回选旧成功、模拟/真实状态分离及旧单轮规范化身份提取。此前类型、格式、文档、构建及 diff 检查结果保留；此次文档检查和完整集成的实际结果另行记录。必需集成阻塞已消除，按交付流程提交后冻结等待独立复核，不提前宣称阶段验收通过。
+
+真实 Provider/Judge 调用 0，真实 Agent 改善验证 0，实际 holdout 读取/运行 0。R5 延期；选型规则、原工作树 .gitignore/CLAUDE.md、个人材料和已验收分支未改。当前新增能力仅待独立复核，历史验收通过结论仍只属于 `64133fe`。

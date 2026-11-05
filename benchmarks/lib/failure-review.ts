@@ -217,6 +217,7 @@ function summarizeToolResult(result: unknown) {
 }
 
 export interface FailureReviewOptions {
+  behaviorReviews?: Record<string, string>;
   /** Completed copy of the generated template, kept inside this private run. */
   adjudicationsFile?: string;
 }
@@ -759,11 +760,56 @@ export async function reviewFailures(
     ),
   }));
   const counts = summarizeAttributions(reviews);
+  const behaviorClosure = options.behaviorReviews
+    ? await (
+        await import('./behavior-validation.js')
+      ).behaviorRepairStatus(runDirectory, options.behaviorReviews)
+    : null;
   const revision = hash({
     evidenceRevision,
     adjudicationsHash: adjudications?.sha256 ?? null,
+    ...(options.behaviorReviews
+      ? {
+          behaviorReviewInputHash: hash(options.behaviorReviews),
+          behaviorStateHash: hash(behaviorClosure),
+        }
+      : {}),
   });
+  const behaviorComplete =
+    !!behaviorClosure &&
+    reviews.length > 0 &&
+    reviews.every(
+      (row) =>
+        row.attribution.category === 'agent_error' &&
+        behaviorClosure.results.some(
+          (state) =>
+            state.executionIndex === row.executionIndex &&
+            state.agentBehaviorRepairVerified,
+        ),
+    );
   const report = {
+    ...(behaviorClosure
+      ? {
+          behaviorRepairClosure: {
+            ...behaviorClosure,
+            complete: behaviorComplete,
+            mechanismComplete:
+              !!behaviorClosure.mechanismComplete &&
+              reviews.length > 0 &&
+              reviews.every(
+                (row) =>
+                  row.attribution.category === 'agent_error' &&
+                  behaviorClosure.results.some(
+                    (state) =>
+                      state.executionIndex === row.executionIndex &&
+                      (state.agentBehaviorRepairVerified ||
+                        state.offlineMechanismVerified),
+                  ),
+              ),
+            originalFailuresPreserved: true,
+          },
+        }
+      : {}),
     schemaVersion: 2,
     runId: path.basename(runDirectory),
     revision,
@@ -878,7 +924,12 @@ export async function reviewFailures(
     `Reviewed attempts: ${reviews.length}; human-reviewed: ${counts.humanReviewedAttempts}; human-confirmed: ${counts.confirmedAttempts}; unresolved: ${counts.unresolvedAttempts}; unresolved evidence-blocked: ${counts.evidenceBlockedAttempts}.`,
     `Observed business failures: ${report.businessFailedAttempts}; business verdicts unavailable: ${report.businessNotEvaluableAttempts}; invalid measurements: ${report.measurementInvalidAttempts}; unknown measurements: ${report.measurementUnknownAttempts}; changed business verdicts: ${report.businessVerdictChangedAttempts}; changed measurement verdicts: ${report.measurementVerdictChangedAttempts}; check-state disagreements: ${report.recordedCheckDisagreementAttempts}. Reviewed attempts include disagreements and are not a failure-rate denominator.`,
     `Repair lifecycle: open/reopened ${report.failureRepairClosure.repairsOpen}; resolved ${report.failureRepairClosure.repairsResolved}; same-sample offline regrades verified ${report.failureRepairClosure.sameSampleRegradesVerified}; closure complete ${report.failureRepairClosure.complete}.`,
-    '',
+    ...(behaviorClosure
+      ? [
+          `Behavior rerun: verified real closures ${behaviorClosure.closedItems}; simulated closures ${behaviorClosure.simulatedClosedItems}; real behavior verified ${behaviorComplete}. Simulations validate the mechanism only.`,
+          '',
+        ]
+      : []),
     '| Attribution category (unresolved is not confirmed) | Attempts |',
     '|---|---:|',
     ...Object.entries(counts.categories).map(

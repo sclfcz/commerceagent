@@ -1,3 +1,9 @@
+import {
+  beginBehaviorAttempt,
+  finishBehaviorAttempt,
+  type BehaviorLaunch,
+} from './behavior-execution.js';
+import { candidateIdentity } from './behavior-evidence.js';
 import { auditFixtureCalls } from '../assertions/audit.js';
 import { assertSpike } from '../assertions/spike.js';
 import {
@@ -119,6 +125,7 @@ export interface AttemptContext {
   timeoutMs: number;
   expectedRuntimeSourceHash: string;
   freshStates: FreshStateTracker;
+  behaviorLaunch?: BehaviorLaunch;
 }
 
 export function createAttemptContext(
@@ -155,6 +162,15 @@ export async function attempt(
 ) {
   const { repository, pinnedImage, timeoutMs, freshStates } = context;
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  if (context.behaviorLaunch)
+    beginBehaviorAttempt(context.behaviorLaunch, directory, {
+      caseId: test.id,
+      repetition,
+      candidateHash: candidateIdentity(
+        candidate as unknown as Record<string, unknown>,
+      ),
+      profileHash: hash(profileSelection?.profile ?? {}),
+    });
   const sourceHash = runtimeSourceHash(repository);
   if (sourceHash !== context.expectedRuntimeSourceHash)
     throw new ContextFailure();
@@ -580,6 +596,8 @@ export async function attempt(
           );
         await fixture.close();
       } finally {
+        if (context.behaviorLaunch && !interrupted)
+          finishBehaviorAttempt(context.behaviorLaunch, directory);
         if (interrupted)
           persistInterruptionEvidence({
             directory,

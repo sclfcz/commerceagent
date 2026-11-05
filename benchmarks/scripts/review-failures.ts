@@ -4,13 +4,21 @@ import { fileURLToPath } from 'node:url';
 import { reviewFailures } from '../lib/failure-review.js';
 
 export async function runFailureReview(args = process.argv.slice(2)) {
-  const [directory, flag, adjudicationsFile, ...extra] = args;
+  const [directory, ...flags] = args;
   if (
     !directory ||
-    extra.length ||
-    (flag !== undefined && (flag !== '--adjudications' || !adjudicationsFile))
+    flags.length % 2 ||
+    flags.some(
+      (value, index) =>
+        index % 2 === 0 &&
+        !['--adjudications', '--behavior-reviews'].includes(value),
+    )
   )
     throw new Error('failure_review_usage');
+  const value = (flag: string) =>
+    flags.includes(flag) ? flags[flags.indexOf(flag) + 1] : undefined;
+  const adjudicationsFile = value('--adjudications');
+  const behaviorMapping = value('--behavior-reviews');
   const repositoryRoot = fileURLToPath(new URL('../../', import.meta.url));
   const candidates = [
     path.resolve(repositoryRoot, directory),
@@ -19,7 +27,16 @@ export async function runFailureReview(args = process.argv.slice(2)) {
   ];
   const runDirectory = candidates.find((candidate) => fs.existsSync(candidate));
   if (!runDirectory) throw new Error('failure_review_run_not_found');
-  return reviewFailures(runDirectory, { adjudicationsFile });
+  return reviewFailures(runDirectory, {
+    adjudicationsFile,
+    ...(behaviorMapping
+      ? {
+          behaviorReviews: JSON.parse(
+            fs.readFileSync(path.resolve(behaviorMapping), 'utf8'),
+          ),
+        }
+      : {}),
+  });
 }
 
 if (
@@ -38,6 +55,18 @@ if (
             report.recordedCheckDisagreementAttempts,
           categories: report.categories,
           failureRepairClosure: report.failureRepairClosure,
+          behaviorRepairClosure: report.behaviorRepairClosure
+            ? {
+                complete: report.behaviorRepairClosure.complete,
+                mechanismComplete:
+                  report.behaviorRepairClosure.mechanismComplete,
+                closedItems: report.behaviorRepairClosure.closedItems,
+                simulatedClosedItems:
+                  report.behaviorRepairClosure.simulatedClosedItems,
+                agentBehaviorRepairVerified:
+                  report.behaviorRepairClosure.agentBehaviorRepairVerified,
+              }
+            : undefined,
           unresolvedAttempts: report.unresolvedAttempts,
           causalReviewComplete: report.causalReviewComplete,
           stage4ReviewPassed: report.stage4ReviewPassed,

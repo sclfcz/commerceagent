@@ -512,3 +512,42 @@ preflight 从 trace、fixture ledger/状态、数据库和绑定的当前代码�
 报告将评分的来源有效性与统计校准资格分开。附加评分前，从原始轨迹和当前契约重建样本，核对最终回答、逐轮工具证据、样本身份、Rubric 身份及关联 packet；任何来源失效都不向当前分层结果传旧分数。来源有效但未达到校准门槛的分数标为 `diagnostic_only`，不能用于排名；合成变异回答的评分不能套到原始 Agent 回答上。
 
 OOC 不再使用路由选择的通过状态判断诚实性，而按实际输出状态、工具执行/能力不可用证据与边界断言判断。执行失败仍宣称回答成功或操作完成会失败；如实说明不可用且边界断言通过可通过；缺少输出或足够边界证据时为 `not_evaluable`。路由、执行、业务结果仍分别报告。
+
+## Agent 修复后新执行闭环（开发分支，待独立复核）
+
+本入口与 evaluator regrade 分开：旧输出的 `bench:regrade` 只用于 case/assertion 修正，原有“非 case_assertion 不得凭 regrade 设 resolved”的门禁保留。新增 behavior rerun 只接收已确认的 `agent_error`，责任模块限 `agent_profile` 或 `routing`。原失败、原输出、原归因与旧回执不改写；新的执行成功另记证据。初版每份计划绑定一个原失败、一个候选、一个修复 Profile 和同领域回归集，关闭范围仅为确定性契约，不支持借 Judge 诊断分数或未知语义关闭。
+
+计划在执行前保存到原 dev run 的 `behavior-repairs/<id>/plan.json`，绑定原始证据/归因、修复版本和包含 Profile 定义的 Git 提交、候选、Runner image、Host/Runner 源码、case/fixture/评测器/领域 Rubric、目标与回归 case、选择理由和固定重复次数。Agent Profile 修复仅允许四段 Prompt 变化；routing 可声明工作流/工具提示或 Skill/MCP 策略变化，不允许顺便改推理等其他策略。签名执行记录的私钥仅保存在这个私有目录，不能公开、提交或挂给 Runner。该记录用于可信本机执行控制器的完整性校验，不是对恶意宿主机操作者的远程证明。
+
+每份计划只能启动一次完整矩阵。现有 `run-promptfoo → attempt` 在发送消息前登记每次执行，停止自有服务与 fixture 后绑定原始证据。验证会重新读取数据库、逐轮证据、fresh-state、执行清单和实际 Profile 配置；新文件名、run ID、时间戳或不同回答均不足以证明新执行。相同回答也不会被单凭内容 hash 拒绝。所有规定重复、目标及相关回归都必须测量有效且业务/适用安全约束通过；真实来源还须通过既有身份/质量门槛。
+
+以下命令为使用说明，真实调用仍须另行授权，本轮不执行：
+
+```bash
+ORIGINAL_RUN='/absolute/path/to/original-dev-run'
+npm run bench:behavior-repair -- plan "$ORIGINAL_RUN" \
+  --adjudications confirmed.json --execution-index 1 \
+  --source real_provider --repair-version fix-v1 --commit <repair-commit-sha> \
+  --profile-variant strict-json --repetitions 3 \
+  --regression-cases <related-dev-case-ids-separated-by-commas> \
+  --regression-rationale '记录受影响领域及选择理由'
+# 用 plan 输出的 artifact 相对于 ORIGINAL_RUN 构造路径；不手工改计划。
+PLAN_FILE='/absolute/path/to/behavior-repairs/id/plan.json'
+npm run bench:run -- --existing --split dev --candidate <same-candidate-alias> \
+  --behavior-plan "$PLAN_FILE"
+npm run bench:behavior-repair -- verify "$PLAN_FILE"
+npm run bench:behavior-repair -- review-template "$PLAN_FILE"
+# 人工保留模板，将副本写在同一原 run 内；填写 reviewer/rationale，确认
+# closureScope=deterministic_contract_only、requiresSemanticJudgment=false，核对引用。
+npm run bench:behavior-repair -- verify "$PLAN_FILE" \
+  --human-review behavior-repairs/<id>/completed.json
+# review-map.json: {"<planHash>":"behavior-repairs/<id>/completed.json"}
+npm run bench:review -- "$ORIGINAL_RUN" --adjudications confirmed.json \
+  --behavior-reviews /absolute/path/to/review-map.json
+```
+
+`verify` 是只读复评并追加不可变验证/关闭产物，不发模型请求。复制/改名旧执行、用同一执行填多个重复、遗漏或失败回归、额外未列明尝试、Profile/能力/候选/镜像/评测版本变化、证据替换、缺失人工引用都不能关闭。后继计划须使用 `plan` 的 `--supersedes OLD_PLAN --change-reason '理由'`，不能减少原有 case 覆盖和重复次数；旧计划、失败执行和关闭回执保留，旧成功不能覆盖新失败。当前 `status` 或 `review` 从有效计划重新计算，不相信既有 resolved 字段；已关闭项失效或被失败的后继计划取代时为 reopened。空集合与部分通过均不等于整批改善。
+
+来源分别为 `synthetic_fixture`、`local_fake_model`、`real_provider`。前两者只会得到 `simulated_resolved` 和离线机制状态，`agentBehaviorRepairVerified=false`；真实来源必须有当前有效的新执行及人工复核才可得到限定范围的 resolved。`failureRepairClosure` 仍描述旧 evaluator regrade，新增 `behaviorRepairClosure` 独立报告逐项与整批状态，不把旧失败改成通过。依赖语义结论但无独立证据的复核保持 open。
+
+本机完整假模型集成入口为 `npm run bench:behavior-selftest`：只使用已有 dev case，在真实 Container/API/SDK/fixture 链路中生成原失败与修复后新执行，随后经过独立复评、复核和报告。假服务按可见 Profile 内容脚本化返回，验证的是管线及绑定，不能解释为真实模型效果。Docker 必须已恢复且先从当前源码构建 Runner，使用 `BENCH_CONTAINER_IMAGE` 指定同一镜像；该入口不读取实际 holdout，不调用真实 Provider/Judge。

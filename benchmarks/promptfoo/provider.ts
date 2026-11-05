@@ -164,6 +164,16 @@ async function getState(): Promise<CandidateRunState> {
           pinnedImage,
           timeoutMs,
           expectedRuntimeSourceHash,
+          ...(fs.existsSync(path.join(runDirectory, 'behavior-launch.json'))
+            ? {
+                behaviorLaunch: JSON.parse(
+                  fs.readFileSync(
+                    path.join(runDirectory, 'behavior-launch.json'),
+                    'utf8',
+                  ),
+                ),
+              }
+            : {}),
         }),
         prices: loadPrices(path.join(benchmarkDirectory, 'pricing.yaml')),
         runDirectory,
