@@ -91,6 +91,7 @@ export function resolveEffectiveAgentProfile(
     profile,
     effectiveRuntimePolicy,
     profile.name,
+    profile.model_config_id,
   );
   return {
     ...profile,

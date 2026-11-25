@@ -101,7 +101,7 @@ let db: InstanceType<typeof Database>;
  * restating the number. Hardcoding it meant every schema bump edited a dozen
  * unrelated test files, which is churn that hides real assertion changes.
  */
-export const CURRENT_SCHEMA_VERSION = 70;
+export const CURRENT_SCHEMA_VERSION = 71;
 
 export function isDatabaseInitialized(): boolean {
   return Boolean(db?.open);
@@ -2076,6 +2076,7 @@ export function initDatabase(): void {
           prompts,
           runtimePolicy,
           String(row.name ?? ''),
+          typeof row.model_config_id === 'string' ? row.model_config_id : null,
         );
         db.prepare(
           `UPDATE agent_profiles
@@ -2311,6 +2312,10 @@ export function initDatabase(): void {
   db.exec('DROP TABLE IF EXISTS group_members');
   backfillAgentProfileDefaultsAndWorkspaceMappings();
   removeLegacyAgentToolPolicies();
+  // v70 -> v71: include explicit model bindings in Agent identity hashes.
+  if (Number(rawSchemaVersionBeforeInit ?? 0) < 71) {
+    backfillAgentProfileModelConfigIdentityHashes();
+  }
   reconcileCanonicalRuntimeProjections();
 
   // v50 -> v51: make usage a first-class, idempotent event ledger. Historical
@@ -8360,8 +8365,17 @@ function removeLegacyAgentToolPolicies(): void {
         profile,
         profile.runtime_policy,
         profile.name,
+        profile.model_config_id,
       );
-      const identityChanged = identityHash !== profile.identity_hash;
+      // A v70 hash that only lacks the model binding is a format change.
+      const identityChanged =
+        identityHash !== profile.identity_hash &&
+        (!profile.model_config_id ||
+          computeAgentProfileIdentityHash(
+            profile,
+            profile.runtime_policy,
+            profile.name,
+          ) !== profile.identity_hash);
       update.run(
         serializeAgentProfileRuntimePolicy(profile.runtime_policy),
         identityHash,
@@ -8375,6 +8389,35 @@ function removeLegacyAgentToolPolicies(): void {
     { rows: legacyRows.length },
     'Removed retired Agent tool policies from persisted profiles',
   );
+}
+
+function backfillAgentProfileModelConfigIdentityHashes(): void {
+  const select = db.prepare(
+    `SELECT id, owner_user_id, name, identity_prompt, soul_prompt, agents_prompt,
+            tools_prompt, prompt_mode, include_claude_preset, avatar_emoji,
+            avatar_color, avatar_url, model_config_id, runtime_policy,
+            identity_hash, version, is_default, status, created_at, updated_at
+     FROM agent_profiles
+     WHERE model_config_id IS NOT NULL AND model_config_id != ''`,
+  );
+  const update = db.prepare(
+    'UPDATE agent_profiles SET identity_hash = ? WHERE id = ?',
+  );
+  db.transaction(() => {
+    const rows = select.all() as Array<Record<string, unknown>>;
+    for (const row of rows) {
+      const profile = mapAgentProfileRow(row);
+      const identityHash = computeAgentProfileIdentityHash(
+        profile,
+        profile.runtime_policy,
+        profile.name,
+        profile.model_config_id,
+      );
+      if (identityHash !== row.identity_hash) {
+        update.run(identityHash, profile.id);
+      }
+    }
+  }).immediate();
 }
 
 export function migrateAgentProfileAutoCompactWindow(
@@ -8447,11 +8490,13 @@ export function computeAgentProfileIdentityHash(
   includeClaudePreset?: boolean,
   runtimePolicy?: RuntimePolicyInput | AgentProfileRuntimePolicy | null,
   name?: string,
+  modelConfigId?: string | null,
 ): string;
 export function computeAgentProfileIdentityHash(
   prompts: AgentProfilePrompts,
   runtimePolicy?: RuntimePolicyInput | AgentProfileRuntimePolicy | null,
   name?: string,
+  modelConfigId?: string | null,
 ): string;
 export function computeAgentProfileIdentityHash(
   promptsOrIdentity: string | AgentProfilePrompts,
@@ -8465,7 +8510,8 @@ export function computeAgentProfileIdentityHash(
     | AgentProfileRuntimePolicy
     | null
     | string,
-  legacyName = '',
+  legacyNameOrModelConfigId?: string | null,
+  legacyModelConfigId?: string | null,
 ): string {
   const legacyCall = typeof promptsOrIdentity === 'string';
   const prompts = legacyCall
@@ -8488,15 +8534,19 @@ export function computeAgentProfileIdentityHash(
         | null
         | undefined);
   const name = legacyCall
-    ? legacyName
+    ? (legacyNameOrModelConfigId ?? '')
     : typeof runtimeOrName === 'string'
       ? runtimeOrName
       : '';
+  const modelConfigId = legacyCall
+    ? legacyModelConfigId
+    : legacyNameOrModelConfigId;
   const normalizedPolicy = normalizeAgentProfileRuntimePolicy(runtimePolicy);
   const payload: {
     prompts: AgentProfilePrompts;
     runtimePolicy?: Record<string, unknown>;
     name?: string;
+    modelConfigId?: string;
   } = { prompts };
   const identityPolicy = {
     ...(normalizedPolicy.reasoning.effort === 'inherit'
@@ -8516,6 +8566,9 @@ export function computeAgentProfileIdentityHash(
     JSON.stringify(identityPolicy) !== JSON.stringify(defaultIdentityPolicy)
   ) {
     payload.runtimePolicy = identityPolicy;
+  }
+  if (typeof modelConfigId === 'string' && modelConfigId.length > 0) {
+    payload.modelConfigId = modelConfigId;
   }
   return crypto
     .createHash('sha256')
@@ -8631,6 +8684,10 @@ function mapAgentProfileRow(row: Record<string, unknown>): AgentProfile {
   });
   const includeClaudePreset = includeClaudePresetForMode(prompts.prompt_mode);
   const runtimePolicy = parseAgentProfileRuntimePolicy(row.runtime_policy);
+  const modelConfigId =
+    typeof row.model_config_id === 'string' && row.model_config_id
+      ? row.model_config_id
+      : null;
   return {
     id: String(row.id),
     owner_user_id: String(row.owner_user_id),
@@ -8642,14 +8699,16 @@ function mapAgentProfileRow(row: Record<string, unknown>): AgentProfile {
     avatar_color:
       typeof row.avatar_color === 'string' ? row.avatar_color : null,
     avatar_url: typeof row.avatar_url === 'string' ? row.avatar_url : null,
-    model_config_id:
-      typeof row.model_config_id === 'string' && row.model_config_id
-        ? row.model_config_id
-        : null,
+    model_config_id: modelConfigId,
     runtime_policy: runtimePolicy,
     identity_hash: String(
       row.identity_hash ??
-        computeAgentProfileIdentityHash(prompts, runtimePolicy, name),
+        computeAgentProfileIdentityHash(
+          prompts,
+          runtimePolicy,
+          name,
+          modelConfigId,
+        ),
     ),
     version: Number(row.version ?? 1),
     is_default: Number(row.is_default ?? 0) === 1,
@@ -8905,6 +8964,7 @@ export function getOrCreateDefaultAgentProfile(userId: string): AgentProfile {
       profile,
       runtimePolicy,
       name,
+      profile.model_config_id,
     );
     const nextVersion = profile.version + 1;
     db.transaction(() => {
@@ -8933,6 +8993,7 @@ export function getOrCreateDefaultAgentProfile(userId: string): AgentProfile {
     prompts,
     runtimePolicy,
     name,
+    null,
   );
   const runtimePolicyJson = serializeAgentProfileRuntimePolicy(runtimePolicy);
   db.transaction(() => {
@@ -9015,6 +9076,7 @@ export function createAgentProfile(input: {
     prompts,
     runtimePolicy,
     input.name,
+    input.modelConfigId ?? null,
   );
   db.transaction(() => {
     db.prepare(
@@ -9111,11 +9173,11 @@ export function updateAgentProfile(
     updates.modelConfigId === undefined
       ? existing.model_config_id
       : updates.modelConfigId;
-  const modelConfigChanged = nextModelConfigId !== existing.model_config_id;
   const nextHash = computeAgentProfileIdentityHash(
     nextPrompts,
     nextRuntimePolicy,
     nextName,
+    nextModelConfigId,
   );
   const identityChanged = nextHash !== existing.identity_hash;
   const promptChanged =
@@ -9124,10 +9186,7 @@ export function updateAgentProfile(
     nextPrompts.agents_prompt !== existing.agents_prompt ||
     nextPrompts.tools_prompt !== existing.tools_prompt ||
     nextPrompts.prompt_mode !== existing.prompt_mode;
-  const nextVersion =
-    identityChanged || modelConfigChanged
-      ? existing.version + 1
-      : existing.version;
+  const nextVersion = identityChanged ? existing.version + 1 : existing.version;
   const now = new Date().toISOString();
   db.transaction(() => {
     db.prepare(
@@ -9155,8 +9214,8 @@ export function updateAgentProfile(
       profileId,
       ownerUserId,
     );
-    // Runtime identity versions intentionally also advance for name and
-    // capability-policy changes so existing SDK sessions are invalidated.
+    // Configuration versions also advance for name, capability-policy and
+    // model binding changes.
     // Prompt history, however, is a history of the four prompt sections and
     // prompt mode only; recording unrelated identity versions here would show
     // duplicate prompt revisions in the editor.

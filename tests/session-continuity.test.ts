@@ -14,6 +14,7 @@ vi.mock('../src/logger.js', () => ({
 }));
 
 const continuity = await import('../src/session-continuity.js');
+const { computeAgentProfileIdentityHash } = await import('../src/db.js');
 type Profile = Parameters<
   typeof continuity.planAgentProfileSessionContinuity
 >[1];
@@ -41,7 +42,34 @@ describe('planAgentProfileSessionContinuity', () => {
     ).toEqual({ kind: 'unchanged' });
   });
 
-  test('a model-only version bump refreshes without dropping the session', () => {
+  test('a model binding change refreshes without dropping the session', () => {
+    const previousHash = computeAgentProfileIdentityHash(
+      '',
+      true,
+      undefined,
+      profile.name,
+      'model-a',
+    );
+    const nextHash = computeAgentProfileIdentityHash(
+      '',
+      true,
+      undefined,
+      profile.name,
+      'model-b',
+    );
+    expect(
+      continuity.planAgentProfileSessionContinuity(
+        {
+          agent_profile_id: profile.id,
+          agent_profile_version: profile.version - 1,
+          identity_hash: previousHash,
+        },
+        { ...profile, identity_hash: nextHash, model_config_id: 'model-b' },
+      ),
+    ).toEqual({ kind: 'refresh', profileSwitched: false });
+  });
+
+  test('a version difference alone does not refresh the session', () => {
     expect(
       continuity.planAgentProfileSessionContinuity(
         {
@@ -51,7 +79,7 @@ describe('planAgentProfileSessionContinuity', () => {
         },
         profile,
       ),
-    ).toEqual({ kind: 'refresh', profileSwitched: false });
+    ).toEqual({ kind: 'unchanged' });
   });
 
   test('switching the workspace to another profile is flagged', () => {
@@ -60,7 +88,7 @@ describe('planAgentProfileSessionContinuity', () => {
         {
           agent_profile_id: 'agent-0',
           agent_profile_version: 3,
-          identity_hash: 'hash-a',
+          identity_hash: 'hash-b',
         },
         profile,
       ),

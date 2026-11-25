@@ -17,6 +17,7 @@ vi.mock('../src/config.js', async () => ({
 
 const {
   initDatabase,
+  closeDatabase,
   createUser,
   listAgentProfilesForUser,
   createAgentProfile,
@@ -25,6 +26,7 @@ const {
   assignWorkspaceAgentProfile,
   deleteWorkspaceAgentProfile,
   getAgentProfileForWorkspace,
+  getAgentProfile,
   getWorkspaceAgentProfileId,
   setRegisteredGroup,
   setSession,
@@ -314,7 +316,7 @@ describe('AgentProfile DB model', () => {
     );
   });
 
-  test('persists and versions Agent model configuration changes', () => {
+  test('fingerprints and versions model changes without adding prompt snapshots', () => {
     const userId = 'agent-profile-model-config';
     seedUser(userId);
     const profile = createAgentProfile({
@@ -324,22 +326,106 @@ describe('AgentProfile DB model', () => {
     });
 
     expect(profile.model_config_id).toBe('provider-a');
+    expect(profile.identity_hash).toBe(
+      computeAgentProfileIdentityHash(
+        profile,
+        profile.runtime_policy,
+        profile.name,
+        'provider-a',
+      ),
+    );
+    const history = listAgentProfilePromptVersions(profile.id, userId);
+    expect(history).toHaveLength(1);
     const same = updateAgentProfile(profile.id, userId, {
       modelConfigId: 'provider-a',
     });
     expect(same?.version).toBe(profile.version);
+    expect(same?.identity_hash).toBe(profile.identity_hash);
 
     const switched = updateAgentProfile(profile.id, userId, {
       modelConfigId: 'provider-b',
     });
     expect(switched?.model_config_id).toBe('provider-b');
     expect(switched?.version).toBe(profile.version + 1);
+    expect(switched?.identity_hash).not.toBe(profile.identity_hash);
 
     const inherited = updateAgentProfile(profile.id, userId, {
       modelConfigId: null,
     });
     expect(inherited?.model_config_id).toBeNull();
     expect(inherited?.version).toBe(profile.version + 2);
+    expect(inherited?.identity_hash).not.toBe(switched?.identity_hash);
+    expect(inherited?.identity_hash).toBe(
+      computeAgentProfileIdentityHash(
+        profile,
+        profile.runtime_policy,
+        profile.name,
+      ),
+    );
+    expect(listAgentProfilePromptVersions(profile.id, userId)).toEqual(history);
+  });
+
+  test('omits null and empty model bindings from the identity hash', () => {
+    const userId = 'agent-profile-inherited-model-config';
+    seedUser(userId);
+    const input = { ownerUserId: userId, name: 'Inherited Model Agent' };
+    const implicit = createAgentProfile(input);
+    const explicit = createAgentProfile({ ...input, modelConfigId: null });
+
+    expect(explicit.identity_hash).toBe(implicit.identity_hash);
+    expect(
+      computeAgentProfileIdentityHash('', true, undefined, input.name, ''),
+    ).toBe(implicit.identity_hash);
+    expect(
+      computeAgentProfileIdentityHash('', true, undefined, input.name, null),
+    ).toBe(implicit.identity_hash);
+  });
+
+  test('backfills the v70 model-bound identity hash without changing profile history', () => {
+    const userId = 'agent-profile-model-config-backfill';
+    seedUser(userId);
+    const profile = createAgentProfile({
+      ownerUserId: userId,
+      name: 'Legacy Model Agent',
+      agentsPrompt: 'Use the pinned model.',
+      modelConfigId: 'provider-a',
+      runtimePolicy: { reasoning: { effort: 'high' } },
+    });
+    const inherited = getOrCreateDefaultAgentProfile(userId);
+    const oldHash = computeAgentProfileIdentityHash(
+      profile,
+      profile.runtime_policy,
+      profile.name,
+    );
+    expect(oldHash).not.toBe(profile.identity_hash);
+    closeDatabase();
+
+    const legacy = new Database(path.join(tmpStoreDir, 'messages.db'));
+    legacy.exec(
+      "UPDATE router_state SET value = '70' WHERE key = 'schema_version'",
+    );
+    legacy
+      .prepare('UPDATE agent_profiles SET identity_hash = ? WHERE id = ?')
+      .run(oldHash, profile.id);
+    legacy
+      .prepare(
+        'UPDATE agent_profile_prompt_versions SET identity_hash = ? WHERE agent_profile_id = ?',
+      )
+      .run(oldHash, profile.id);
+    legacy.close();
+
+    for (let restart = 0; restart < 2; restart += 1) {
+      initDatabase();
+      expect(getAgentProfile(profile.id)).toEqual(profile);
+      expect(getAgentProfile(inherited.id)).toEqual(inherited);
+      expect(listAgentProfilePromptVersions(profile.id, userId)).toEqual([
+        expect.objectContaining({
+          version: profile.version,
+          identity_hash: oldHash,
+        }),
+      ]);
+      if (restart === 0) closeDatabase();
+    }
   });
 
   test('stores avatar overrides without changing runtime identity version', () => {
