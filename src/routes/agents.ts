@@ -1,4 +1,4 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
@@ -7,6 +7,11 @@ import { getWebDeps } from '../web-context.js';
 import { authMiddleware } from '../middleware/auth.js';
 import { canAccessGroup, canModifyGroup } from '../web-context.js';
 import { can, getResourceOrgId, resourcesShareOrg } from '../org-acl.js';
+import { WorkspaceRuntimeQuiesceError } from '../agent-profile-runtime.js';
+import {
+  mutateOrgRuntimeTargetsAroundQuiesce,
+  sessionProfileRuntimeTarget,
+} from '../org-runtime-mutation.js';
 import {
   clearSessionChannelOwner,
   getRegisteredGroup,
@@ -36,6 +41,7 @@ import {
 } from '../db.js';
 import { DATA_DIR } from '../config.js';
 import type {
+  AgentProfile,
   AudienceMode,
   AuthUser,
   RegisteredGroup,
@@ -683,6 +689,48 @@ router.patch('/:jid/agents/:agentId', authMiddleware, async (c) => {
   return c.json({ success: true });
 });
 
+/**
+ * The session's AgentProfile selection is part of its runtime identity: stop
+ * the warm Runner around the commit so the next turn cannot resume with the
+ * previous profile's capabilities. A failed post-commit teardown leaves the
+ * queue gate installed (fail-closed) and asks the caller to retry.
+ */
+async function commitSessionAgentProfile(
+  c: Context,
+  agent: SubAgent,
+  profile: AgentProfile | null,
+) {
+  try {
+    const result = await mutateOrgRuntimeTargetsAroundQuiesce(
+      [sessionProfileRuntimeTarget(agent)],
+      `Session ${agent.id} AgentProfile switched`,
+      () => setSessionAgentProfileId(agent.id, profile?.id ?? null),
+    );
+    return c.json({
+      success: true,
+      agent_profile_id: profile?.id ?? null,
+      ...(profile
+        ? { agent_profile_name: profile.name, run_as: profile.run_as }
+        : {}),
+      invalidated_runtime_jids: result.invalidatedRuntimeJids,
+    });
+  } catch (error) {
+    if (error instanceof WorkspaceRuntimeQuiesceError) {
+      return c.json(
+        {
+          error: error.persisted
+            ? '会话智能体已切换，但运行时清理失败；请重试相同请求'
+            : '无法停止活动会话；智能体未切换',
+          persisted: error.persisted,
+          retryable: true,
+        },
+        503,
+      );
+    }
+    throw error;
+  }
+}
+
 // PUT /api/groups/:jid/agents/:agentId/agent-profile — session-level AgentProfile
 // selection. Member-type profiles exist only here: a workspace has no per-turn
 // actor, while a runtime session resolves one from its creator or IM sender.
@@ -716,9 +764,7 @@ router.put('/:jid/agents/:agentId/agent-profile', authMiddleware, async (c) => {
     return c.json({ error: 'agent_profile_id is required' }, 400);
   }
   if (profileId === null) {
-    // TODO(P3): invalidate a warm runner whose session identity changed.
-    setSessionAgentProfileId(agentId, null);
-    return c.json({ success: true, agent_profile_id: null });
+    return commitSessionAgentProfile(c, agent, null);
   }
 
   const profile = getAgentProfile(profileId);
@@ -734,18 +780,14 @@ router.put('/:jid/agents/:agentId/agent-profile', authMiddleware, async (c) => {
   if (profile.run_as === 'member' && agent.kind !== 'conversation') {
     return c.json({ error: 'member 型智能体只能绑定到对话会话' }, 400);
   }
-  // TODO(P3): invalidate a warm runner whose session identity changed.
-  setSessionAgentProfileId(agentId, profile.id);
-  logger.info(
-    { agentId, jid, agentProfileId: profile.id, userId: user.id },
-    'Session AgentProfile switched',
-  );
-  return c.json({
-    success: true,
-    agent_profile_id: profile.id,
-    agent_profile_name: profile.name,
-    run_as: profile.run_as,
-  });
+  const response = await commitSessionAgentProfile(c, agent, profile);
+  if (response.ok) {
+    logger.info(
+      { agentId, jid, agentProfileId: profile.id, userId: user.id },
+      'Session AgentProfile switched',
+    );
+  }
+  return response;
 });
 
 // PATCH /api/groups/:jid/sessions/:sessionId — rename a workspace session

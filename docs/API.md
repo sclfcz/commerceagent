@@ -85,7 +85,16 @@ NULL、资源不存在或调用者无权时统一返回 `404`。
 MCP Server 级授予覆盖同 Server 的工具级引用；工具级授予可单独挂载该 Server，
 未授予的已登记工具进入运行时的 `disallowedTools`。某类能力从未登记时该类完全
 透传；登记任意一项后该类成为白名单。团队组织不能登记或授予 `host_skill`。
-能力变更对暖 Runner 的失效属于 P3（代码中留 `TODO(P3)`）。
+
+组织修改（成员岗位、岗位 grants、组织能力登记、Profile 的 `run_as` /
+`service_grants`）会在提交前后各停止一次受影响的暖 Runner。受影响集合不按静态
+字段判断，而是对每个候选会话分别用修改前与修改后的 Effective Capability 计算
+`identity_hash`：只有 hash 变化的会话（或其成员身份变得无法解析的会话）会被
+停止，其他角色、无引用能力的工作区与任务不受影响。提交成功但提交后清理失败时
+返回 `503`，响应带 `persisted: true`、`retryable: true`，受影响的队列保持
+fail-closed；重试同一请求即可重新清理并解除。成功响应里的
+`invalidated_runtime_jids` 是本次失效的运行时数量。成员被移除或停用后，其 WebSocket
+会立即断开，后续请求按无权限资源统一返回 `404`。
 
 ## 认证
 

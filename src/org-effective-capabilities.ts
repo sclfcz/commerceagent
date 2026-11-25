@@ -457,6 +457,45 @@ export interface ResolvedOrgAgentProfile {
 }
 
 /**
+ * Apply an explicit organization fact set to a platform-resolved profile.
+ *
+ * `resolveOrgEffectiveAgentProfile()` reads these facts from the database; P3
+ * runtime invalidation feeds the *projected* before/after facts through the
+ * same function so a mutation's affected set is decided by the identical
+ * identity hash, never by a second comparison rule.
+ */
+export function applyOrgCapabilityFacts(input: {
+  /** Profile after `resolveEffectiveAgentProfile()` (platform layer). */
+  effectiveProfile: AgentProfile;
+  orgId: string;
+  registeredRefs: readonly string[];
+  grants: readonly string[];
+  actorRole?: OrgCapabilityActorRole | null;
+  catalogue: OrgCapabilityCatalogue;
+}): ResolvedOrgAgentProfile {
+  const capabilities = computeOrgEffectiveCapabilities({
+    profile: input.effectiveProfile,
+    runAs: input.effectiveProfile.run_as,
+    registeredRefs: input.registeredRefs,
+    grants: input.grants,
+    actorRole: input.actorRole ?? null,
+    catalogue: input.catalogue,
+    teamOrganization: !input.orgId.startsWith('personal:'),
+  });
+  return {
+    profile: {
+      ...input.effectiveProfile,
+      runtime_policy: capabilities.resolvedPolicy,
+      identity_hash: computeOrgEffectiveIdentityHash(
+        input.effectiveProfile,
+        capabilities,
+      ),
+    },
+    capabilities,
+  };
+}
+
+/**
  * Resolve the run identity. The platform layer runs first; the organization
  * intersection is applied to its result.
  */
@@ -473,7 +512,6 @@ export function resolveOrgEffectiveAgentProfile(
     );
   }
   const store = getOrgStore();
-  const teamOrganization = !orgId.startsWith('personal:');
   const registeredRefs = store
     .listActiveOrgCapabilities(orgId)
     .map((capability) => capability.ref);
@@ -490,23 +528,14 @@ export function resolveOrgEffectiveAgentProfile(
     grants = effective.service_grants;
   }
 
-  const capabilities = computeOrgEffectiveCapabilities({
-    profile: effective,
-    runAs: effective.run_as,
+  return applyOrgCapabilityFacts({
+    effectiveProfile: effective,
+    orgId,
     registeredRefs,
     grants,
     actorRole,
     catalogue: loadOrgCapabilityCatalogue(effective.owner_user_id),
-    teamOrganization,
   });
-  return {
-    profile: {
-      ...effective,
-      runtime_policy: capabilities.resolvedPolicy,
-      identity_hash: computeOrgEffectiveIdentityHash(effective, capabilities),
-    },
-    capabilities,
-  };
 }
 
 /**

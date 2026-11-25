@@ -247,6 +247,28 @@ let deps: WebDeps | null = null;
 export const wsClients = new Map<WebSocket, WsClientInfo>();
 export const MAX_GROUP_NAME_LEN = 40;
 
+/**
+ * Close every WebSocket authenticated as `userId`. Used when the user loses an
+ * organization membership: event filtering alone would leave the socket open
+ * and replaying organization data until the client reconnects.
+ */
+export function disconnectWebSocketsForUser(
+  userId: string,
+  reason = 'Membership changed',
+): number {
+  let closed = 0;
+  for (const [client, info] of wsClients) {
+    if (info.userId !== userId) continue;
+    try {
+      client.close(1008, reason);
+    } catch {
+      /* already closing */
+    }
+    closed += 1;
+  }
+  return closed;
+}
+
 export function setWebDeps(d: WebDeps): void {
   deps = d;
 }

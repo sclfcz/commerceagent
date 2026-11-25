@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
-import type { Variables } from '../web-context.js';
+import type { Variables, WebDeps } from '../web-context.js';
 import { getWebDeps } from '../web-context.js';
 import { authMiddleware } from '../middleware/auth.js';
 import {
@@ -40,7 +40,9 @@ import {
   resolveEffectiveAgentProfile,
   withAgentProfileLocks,
   WorkspaceRuntimeQuiesceError,
+  type WorkspaceRuntimeQuiesceTarget,
 } from '../agent-profile-runtime.js';
+import { sessionProfileRuntimeTarget } from '../org-runtime-mutation.js';
 import {
   archiveAgentProfile,
   createAgentProfile,
@@ -55,6 +57,7 @@ import {
   getWorkspaceAgentProfileId,
   listAgentChannelMountsForProfile,
   listAgentProfilesForUser,
+  listAgentsByAgentProfileId,
   listAgentProfilePromptVersions,
   listWorkspaceRuntimeSessionsByWorkspace,
   mergeAgentProfileRuntimePolicy,
@@ -135,6 +138,30 @@ function manageableProfile(user: AuthUser, id: string) {
     can(user, { type: 'profile', id }, 'agent.edit')
     ? profile
     : undefined;
+}
+
+/**
+ * Session-level profile bindings (`agents.agent_profile_id`) own dedicated
+ * `{chatJid}#agent:{id}` runtimes that workspace mappings do not cover.
+ */
+function sessionProfileRuntimeTargets(
+  profileId: string,
+): WorkspaceRuntimeQuiesceTarget[] {
+  return listAgentsByAgentProfileId(profileId)
+    .filter((agent) => agent.kind === 'conversation' || agent.kind === 'spawn')
+    .map(sessionProfileRuntimeTarget);
+}
+
+/** A prior failed cleanup leaves a persistent queue gate worth retrying. */
+function runtimeTargetsSafetyBlocked(
+  deps: WebDeps,
+  targets: WorkspaceRuntimeQuiesceTarget[],
+): boolean {
+  return targets.some((target) =>
+    (target.runtimeJids ?? (target.primaryJid ? [target.primaryJid] : [])).some(
+      (jid) => deps.queue.isGroupRuntimeSafetyBlocked?.(jid) ?? false,
+    ),
+  );
 }
 
 /**
@@ -895,22 +922,23 @@ agentProfileRoutes.patch('/:id', authMiddleware, async (c) => {
         const profileWorkspaces = deps
           ? listWorkspaceGroupsForAgentProfile(existing.owner_user_id, id)
           : [];
+        const runtimeTargets: WorkspaceRuntimeQuiesceTarget[] = [
+          ...profileWorkspaces.map((workspace) => ({
+            folder: workspace.group.folder,
+            primaryJid: workspace.jid,
+          })),
+          ...(deps ? sessionProfileRuntimeTargets(id) : []),
+        ];
         const runtimeWasSafetyBlocked =
-          deps != null &&
-          profileWorkspaces.some(
-            ({ jid }) => deps.queue.isGroupRuntimeSafetyBlocked?.(jid) ?? false,
-          );
+          deps != null && runtimeTargetsSafetyBlocked(deps, runtimeTargets);
         const shouldQuiesce =
           sensitiveConfigurationChanged || runtimeWasSafetyBlocked;
-        const workspaces = shouldQuiesce ? profileWorkspaces : [];
-        if (shouldQuiesce && deps && workspaces.length > 0) {
+        const targets = shouldQuiesce ? runtimeTargets : [];
+        if (shouldQuiesce && deps && targets.length > 0) {
           try {
             const result = await quiesceWorkspaceRunnersAroundCommit(
               deps,
-              workspaces.map((workspace) => ({
-                folder: workspace.group.folder,
-                primaryJid: workspace.jid,
-              })),
+              targets,
               {
                 reason: `Agent profile ${id} sensitive configuration changed`,
                 onPostCommitFailure: (runtimeJids) =>
@@ -1015,21 +1043,22 @@ agentProfileRoutes.post(
       const profileWorkspaces = deps
         ? listWorkspaceGroupsForAgentProfile(user.id, id)
         : [];
+      const runtimeTargets: WorkspaceRuntimeQuiesceTarget[] = [
+        ...profileWorkspaces.map((workspace) => ({
+          folder: workspace.group.folder,
+          primaryJid: workspace.jid,
+        })),
+        ...(deps ? sessionProfileRuntimeTargets(id) : []),
+      ];
       const runtimeWasSafetyBlocked =
-        deps != null &&
-        profileWorkspaces.some(
-          ({ jid }) => deps.queue.isGroupRuntimeSafetyBlocked?.(jid) ?? false,
-        );
+        deps != null && runtimeTargetsSafetyBlocked(deps, runtimeTargets);
       const shouldQuiesce = promptChanged || runtimeWasSafetyBlocked;
-      const workspaces = shouldQuiesce ? profileWorkspaces : [];
-      if (shouldQuiesce && deps && workspaces.length > 0) {
+      const targets = shouldQuiesce ? runtimeTargets : [];
+      if (shouldQuiesce && deps && targets.length > 0) {
         try {
           const result = await quiesceWorkspaceRunnersAroundCommit(
             deps,
-            workspaces.map((workspace) => ({
-              folder: workspace.group.folder,
-              primaryJid: workspace.jid,
-            })),
+            targets,
             {
               reason: `Agent profile ${id} prompt version restored`,
               onPostCommitFailure: (runtimeJids) =>
@@ -1120,21 +1149,33 @@ agentProfileRoutes.post('/:id/runtime-cleanup', authMiddleware, async (c) => {
         const profileWorkspaces = deps
           ? listWorkspaceGroupsForAgentProfile(profile.owner_user_id, id)
           : [];
-        if (!deps || profileWorkspaces.length === 0) {
+        if (!deps) {
           return c.json({
             success: true,
             cleaned_runtime_jids: 0,
             runtime_cleanup_pending: false,
           });
         }
-        const targets = profileWorkspaces.map((workspace) => ({
-          folder: workspace.group.folder,
-          primaryJid: workspace.jid,
-        }));
+        const targets: WorkspaceRuntimeQuiesceTarget[] = [
+          ...profileWorkspaces.map((workspace) => ({
+            folder: workspace.group.folder,
+            primaryJid: workspace.jid,
+          })),
+          ...sessionProfileRuntimeTargets(id),
+        ];
+        if (targets.length === 0) {
+          return c.json({
+            success: true,
+            cleaned_runtime_jids: 0,
+            runtime_cleanup_pending: false,
+          });
+        }
         const runtimeJids = Array.from(
           new Set(
-            targets.flatMap((target) =>
-              getWorkspaceRuntimeJids(deps, target.folder, target.primaryJid),
+            targets.flatMap(
+              (target) =>
+                target.runtimeJids ??
+                getWorkspaceRuntimeJids(deps, target.folder, target.primaryJid),
             ),
           ),
         );
@@ -1250,13 +1291,19 @@ agentProfileRoutes.get('/:id/workspaces', authMiddleware, async (c) => {
     const deps = getWebDeps();
     const runtimeCleanupPending =
       deps != null &&
-      listWorkspaceGroupsForAgentProfile(user.id, id).some((workspace) =>
-        getWorkspaceRuntimeJids(
-          deps,
-          workspace.group.folder,
-          workspace.jid,
-        ).some((jid) => deps.queue.isGroupRuntimeSafetyBlocked?.(jid) ?? false),
-      );
+      [
+        ...listWorkspaceGroupsForAgentProfile(user.id, id).flatMap(
+          (workspace) =>
+            getWorkspaceRuntimeJids(
+              deps,
+              workspace.group.folder,
+              workspace.jid,
+            ),
+        ),
+        ...sessionProfileRuntimeTargets(id).flatMap(
+          (target) => target.runtimeJids ?? [],
+        ),
+      ].some((jid) => deps.queue.isGroupRuntimeSafetyBlocked?.(jid) ?? false);
 
     return c.json({
       profile,

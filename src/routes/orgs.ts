@@ -1,10 +1,20 @@
 import { Hono, type Context } from 'hono';
 import { z } from 'zod';
 
+import { WorkspaceRuntimeQuiesceError } from '../agent-profile-runtime.js';
 import { getOrgStore } from '../db.js';
+import { logger } from '../logger.js';
 import { authMiddleware } from '../middleware/auth.js';
-import { parseOrgCapabilityRef } from '../org-capability-refs.js';
+import {
+  normalizeCapabilityGrantList,
+  parseOrgCapabilityRef,
+} from '../org-capability-refs.js';
 import { loadOrgCapabilityCatalogue } from '../org-effective-capabilities.js';
+import {
+  mutateOrgAroundRuntimeQuiesce,
+  type OrgRuntimeFactOverrides,
+} from '../org-runtime-mutation.js';
+import { disconnectWebSocketsForUser } from '../web-context.js';
 import {
   isPersonalOrganization,
   ORG_PERMISSIONS,
@@ -113,6 +123,33 @@ function invalidRequest(c: Context) {
   return c.json({ error: 'Invalid request' }, 400);
 }
 
+function runtimeMutationFailure(error: unknown, action: string) {
+  if (!(error instanceof WorkspaceRuntimeQuiesceError)) return null;
+  return {
+    error: error.persisted
+      ? `${action}已提交，但运行时清理失败；请重试相同请求`
+      : `无法停止受影响的会话；${action}未提交`,
+    persisted: error.persisted,
+    retryable: true,
+  };
+}
+
+async function disconnectRemovedMember(userId: string, orgId: string) {
+  // The member lost access to this organization; stop pushing organization
+  // events to their open sockets immediately. HTTP reads fall back to the
+  // organization ACL and return 404 on the next request.
+  const closed = disconnectWebSocketsForUser(
+    userId,
+    'Organization membership changed',
+  );
+  if (closed > 0) {
+    logger.info(
+      { orgId, userId, closed },
+      'Disconnected organization member WebSockets',
+    );
+  }
+}
+
 orgRoutes.use('*', authMiddleware);
 
 orgRoutes.get('/', (c) => {
@@ -209,20 +246,68 @@ orgRoutes.patch('/:orgId/members/:userId', async (c) => {
     await c.req.json().catch(() => null),
   );
   if (!input.success) return invalidRequest(c);
-  const member = store.updateOrgMemberAsActor(
-    orgId,
-    actorId,
-    userId,
-    input.data,
-  );
-  return member ? c.json({ member }) : notFound(c);
+
+  const existingMember = store.getOrgMember(orgId, userId);
+  if (!existingMember) return notFound(c);
+  const afterStatus = input.data.status ?? existingMember.status;
+  const afterRoleId = input.data.role_id ?? existingMember.role_id;
+  // Role/status changes move the member run identity; a deactivation removes
+  // the actor entirely, which also invalidates that member's sessions.
+  const overrides: OrgRuntimeFactOverrides = {
+    members: new Map<string, { roleId: string } | null>([
+      [userId, afterStatus === 'active' ? { roleId: afterRoleId } : null],
+    ]),
+  };
+
+  try {
+    const result = await mutateOrgAroundRuntimeQuiesce(
+      orgId,
+      overrides,
+      `Organization member ${userId} role/status changed`,
+      () => store.updateOrgMemberAsActor(orgId, actorId, userId, input.data),
+    );
+    const member = result.value;
+    if (!member) return notFound(c);
+    if (existingMember.status === 'active' && afterStatus !== 'active') {
+      await disconnectRemovedMember(userId, orgId);
+    }
+    return c.json({
+      member,
+      invalidated_runtime_jids: result.invalidatedRuntimeJids,
+    });
+  } catch (error) {
+    const failure = runtimeMutationFailure(error, '成员变更');
+    if (failure) return c.json(failure, 503);
+    throw error;
+  }
 });
 
-orgRoutes.delete('/:orgId/members/:userId', (c) => {
+orgRoutes.delete('/:orgId/members/:userId', async (c) => {
   const { orgId, userId } = c.req.param();
-  if (!getOrgStore().removeOrgMemberAsActor(orgId, c.get('user').id, userId))
+  const store = getOrgStore();
+  if (!store.getManageableMemberRole(orgId, c.get('user').id, userId))
     return notFound(c);
-  return c.json({ success: true });
+
+  try {
+    const result = await mutateOrgAroundRuntimeQuiesce(
+      orgId,
+      {
+        members: new Map<string, { roleId: string } | null>([[userId, null]]),
+      },
+      `Organization member ${userId} removed`,
+      () => store.removeOrgMemberAsActor(orgId, c.get('user').id, userId),
+    );
+    if (!result.value) return notFound(c);
+    await disconnectRemovedMember(userId, orgId);
+    return c.json({
+      success: true,
+      invalidated_runtime_jids: result.invalidatedRuntimeJids,
+    });
+  } catch (error) {
+    const failure = runtimeMutationFailure(error, '移除成员');
+    if (failure) return c.json(failure, 503);
+    throw error;
+  }
 });
 
 orgRoutes.post('/:orgId/transfer-ownership', async (c) => {
@@ -235,8 +320,36 @@ orgRoutes.post('/:orgId/transfer-ownership', async (c) => {
     await c.req.json().catch(() => null),
   );
   if (!input.success) return invalidRequest(c);
-  const org = store.transferOwnership(orgId, actorId, input.data.user_id);
-  return org ? c.json({ org: publicOrg(org) }) : notFound(c);
+
+  const roles = store.listOrgRoles(orgId);
+  const ownerRole = roles.find((role) => role.key === 'owner');
+  const adminRole = roles.find((role) => role.key === 'admin');
+  if (!ownerRole || !adminRole) return notFound(c);
+  // Both members change role: the actor becomes admin, the target becomes owner.
+  const overrides: OrgRuntimeFactOverrides = {
+    members: new Map<string, { roleId: string } | null>([
+      [actorId, { roleId: adminRole.id }],
+      [input.data.user_id, { roleId: ownerRole.id }],
+    ]),
+  };
+  try {
+    const result = await mutateOrgAroundRuntimeQuiesce(
+      orgId,
+      overrides,
+      'Organization ownership transferred',
+      () => store.transferOwnership(orgId, actorId, input.data.user_id),
+    );
+    return result.value
+      ? c.json({
+          org: publicOrg(result.value),
+          invalidated_runtime_jids: result.invalidatedRuntimeJids,
+        })
+      : notFound(c);
+  } catch (error) {
+    const failure = runtimeMutationFailure(error, '转让组织');
+    if (failure) return c.json(failure, 503);
+    throw error;
+  }
 });
 
 orgRoutes.get('/:orgId/roles', (c) => {
@@ -339,76 +452,180 @@ orgRoutes.post('/:orgId/capabilities', async (c) => {
   if (!org || !catalogueHasRef(org.owner_user_id, parsed.ref)) {
     return c.json({ error: 'Unknown capability' }, 400);
   }
-
-  const result = store.createOrgCapabilityAsActor(orgId, actorId, {
-    kind: input.data.kind,
-    ref: parsed.ref,
-    risk: input.data.risk,
-  });
-  if (!result) return notFound(c);
-  if (result === 'capability_exists')
+  const currentRefs = store
+    .listActiveOrgCapabilities(orgId)
+    .map((capability) => capability.ref);
+  if (currentRefs.includes(parsed.ref)) {
     return c.json({ error: 'Capability already registered' }, 409);
-  if (result === 'invalid_ref') return invalidRequest(c);
-  return c.json({ capability: publicCapability(result) }, 201);
+  }
+
+  try {
+    const result = await mutateOrgAroundRuntimeQuiesce(
+      orgId,
+      { registeredRefs: [...currentRefs, parsed.ref] },
+      `Organization capability ${parsed.ref} registered`,
+      () =>
+        store.createOrgCapabilityAsActor(orgId, actorId, {
+          kind: input.data.kind,
+          ref: parsed.ref,
+          risk: input.data.risk,
+        }),
+    );
+    const capability = result.value;
+    if (!capability) return notFound(c);
+    if (capability === 'capability_exists')
+      return c.json({ error: 'Capability already registered' }, 409);
+    if (capability === 'invalid_ref') return invalidRequest(c);
+    return c.json(
+      {
+        capability: publicCapability(capability),
+        invalidated_runtime_jids: result.invalidatedRuntimeJids,
+      },
+      201,
+    );
+  } catch (error) {
+    const failure = runtimeMutationFailure(error, '登记能力');
+    if (failure) return c.json(failure, 503);
+    throw error;
+  }
 });
 
 orgRoutes.patch('/:orgId/capabilities/:capabilityId', async (c) => {
   const { orgId, capabilityId } = c.req.param();
+  const actorId = c.get('user').id;
   const input = updateCapabilitySchema.safeParse(
     await c.req.json().catch(() => null),
   );
   if (!input.success) return invalidRequest(c);
-  // TODO(P3): disabling a capability must invalidate warm Runners that already
-  // hold the previous capability snapshot.
-  const capability = getOrgStore().updateOrgCapabilityAsActor(
-    orgId,
-    c.get('user').id,
-    capabilityId,
-    input.data,
-  );
-  return capability
-    ? c.json({ capability: publicCapability(capability) })
-    : notFound(c);
+
+  const store = getOrgStore();
+  if (!store.getAuthorizedRole(orgId, actorId, 'org.manage'))
+    return notFound(c);
+  const existing = store.getOrgCapability(capabilityId);
+  if (!existing || existing.org_id !== orgId) return notFound(c);
+
+  const activeRefs = store
+    .listActiveOrgCapabilities(orgId)
+    .map((capability) => capability.ref);
+  const refsAfter =
+    input.data.status === undefined
+      ? activeRefs
+      : input.data.status === 'active'
+        ? [...new Set([...activeRefs, existing.ref])]
+        : activeRefs.filter((ref) => ref !== existing.ref);
+
+  try {
+    const result = await mutateOrgAroundRuntimeQuiesce(
+      orgId,
+      { registeredRefs: refsAfter },
+      `Organization capability ${existing.ref} updated`,
+      () =>
+        store.updateOrgCapabilityAsActor(
+          orgId,
+          actorId,
+          capabilityId,
+          input.data,
+        ),
+    );
+    return result.value
+      ? c.json({
+          capability: publicCapability(result.value),
+          invalidated_runtime_jids: result.invalidatedRuntimeJids,
+        })
+      : notFound(c);
+  } catch (error) {
+    const failure = runtimeMutationFailure(error, '更新能力');
+    if (failure) return c.json(failure, 503);
+    throw error;
+  }
 });
 
-orgRoutes.delete('/:orgId/capabilities/:capabilityId', (c) => {
+orgRoutes.delete('/:orgId/capabilities/:capabilityId', async (c) => {
   const { orgId, capabilityId } = c.req.param();
-  // TODO(P3): deleting a capability must invalidate warm Runners as well.
-  if (
-    !getOrgStore().deleteOrgCapabilityAsActor(
-      orgId,
-      c.get('user').id,
-      capabilityId,
-    )
-  )
+  const actorId = c.get('user').id;
+  const store = getOrgStore();
+  if (!store.getAuthorizedRole(orgId, actorId, 'org.manage'))
     return notFound(c);
-  return c.json({ success: true });
+  const existing = store.getOrgCapability(capabilityId);
+  if (!existing || existing.org_id !== orgId) return notFound(c);
+
+  const refsAfter = store
+    .listActiveOrgCapabilities(orgId)
+    .map((capability) => capability.ref)
+    .filter((ref) => ref !== existing.ref);
+
+  try {
+    const result = await mutateOrgAroundRuntimeQuiesce(
+      orgId,
+      { registeredRefs: refsAfter },
+      `Organization capability ${existing.ref} deleted`,
+      () => store.deleteOrgCapabilityAsActor(orgId, actorId, capabilityId),
+    );
+    if (!result.value) return notFound(c);
+    return c.json({
+      success: true,
+      invalidated_runtime_jids: result.invalidatedRuntimeJids,
+    });
+  } catch (error) {
+    const failure = runtimeMutationFailure(error, '删除能力');
+    if (failure) return c.json(failure, 503);
+    throw error;
+  }
 });
 
 orgRoutes.put('/:orgId/roles/:roleId/capability-grants', async (c) => {
   const { orgId, roleId } = c.req.param();
+  const actorId = c.get('user').id;
   const input = capabilityGrantsSchema.safeParse(
     await c.req.json().catch(() => null),
   );
   if (!input.success) return invalidRequest(c);
-  const role = getOrgStore().setRoleCapabilityGrantsAsActor(
-    orgId,
-    c.get('user').id,
-    roleId,
-    input.data.grants,
-  );
-  if (!role) return notFound(c);
-  if (role === 'unknown_capability')
-    return c.json(
-      { error: 'Grants must name active capabilities of this organization' },
-      400,
+
+  const store = getOrgStore();
+  if (!store.getAuthorizedRole(orgId, actorId, 'org.manage'))
+    return notFound(c);
+  const existingRole = store.getOrgRole(orgId, roleId);
+  if (!existingRole) return notFound(c);
+
+  const grantsAfter = normalizeCapabilityGrantList(input.data.grants);
+  try {
+    const result = await mutateOrgAroundRuntimeQuiesce(
+      orgId,
+      {
+        roles: new Map([
+          [roleId, { version: existingRole.version + 1, grants: grantsAfter }],
+        ]),
+      },
+      `Organization role ${roleId} capability grants changed`,
+      () =>
+        store.setRoleCapabilityGrantsAsActor(
+          orgId,
+          actorId,
+          roleId,
+          input.data.grants,
+        ),
     );
-  if (role === 'beyond_grantor')
-    return c.json(
-      { error: 'Cannot grant a capability you do not hold yourself' },
-      403,
-    );
-  return c.json({ role: publicRole(role) });
+    const role = result.value;
+    if (!role) return notFound(c);
+    if (role === 'unknown_capability')
+      return c.json(
+        { error: 'Grants must name active capabilities of this organization' },
+        400,
+      );
+    if (role === 'beyond_grantor')
+      return c.json(
+        { error: 'Cannot grant a capability you do not hold yourself' },
+        403,
+      );
+    return c.json({
+      role: publicRole(role),
+      invalidated_runtime_jids: result.invalidatedRuntimeJids,
+    });
+  } catch (error) {
+    const failure = runtimeMutationFailure(error, '更新岗位授权');
+    if (failure) return c.json(failure, 503);
+    throw error;
+  }
 });
 
 orgRoutes.get('/:orgId/members/:userId/im-identities', (c) => {

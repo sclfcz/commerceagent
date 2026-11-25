@@ -373,3 +373,37 @@ test('binds and removes an organization IM identity', async () => {
   );
   expect(removed.status).toBe(200);
 });
+
+test('deactivating a member disconnects their WebSockets and hides the organization', async () => {
+  const roles = await (await call('GET', `/${teamOrgId}/roles`)).json();
+  const support = roles.roles.find(
+    (role: { key: string }) => role.key === 'support',
+  );
+  expect(
+    db.getOrgStore().addOrgMember(teamOrgId, 'outsider', support.id),
+  ).toBeTruthy();
+
+  const { wsClients } = await import('../src/web-context.js');
+  const close = vi.fn();
+  const socket = { close } as unknown as Parameters<typeof wsClients.set>[0];
+  wsClients.set(socket, {
+    sessionId: 'outsider-ws',
+    userId: 'outsider',
+    role: 'member',
+  });
+
+  // `worker` owns the organization at this point in the suite.
+  as('worker');
+  const patched = await call('PATCH', `/${teamOrgId}/members/outsider`, {
+    status: 'inactive',
+  });
+  expect(patched.status).toBe(200);
+  expect(close).toHaveBeenCalledWith(1008, 'Organization membership changed');
+  wsClients.delete(socket);
+
+  as('outsider');
+  await expect(call('GET', `/${teamOrgId}`)).resolves.toMatchObject({
+    status: 404,
+  });
+  as('owner');
+});

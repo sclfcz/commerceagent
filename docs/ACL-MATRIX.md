@@ -229,6 +229,12 @@ read-only 投影按 host-issued turn ID 精确匹配当前或已接纳的 queued
 会话级 Profile 选择要求会话创建人或工作区 owner，Profile 与会话同组织，并要求
 会话是 `conversation` 类型且调用者持有 Profile 的 `agent.use`。
 
+成员被移除或停用后，其已建立的 WebSocket 立即断开，后续请求按无权限资源统一
+返回 404。岗位、岗位授予、能力登记或会话 Profile 的变化按修改前后
+`identity_hash` 的差异失效受影响的暖 Runner：只有 hash 变化的会话（或其 actor
+不再可解析的会话）会被停止，同工作区的其他会话、其他岗位成员与无引用的服务身份
+不受影响。
+
 ## 5. 工作区与 Session 渠道绑定
 
 写操作统一要求目标工作区 Modify，同时校验 IM Chat 属于同一用户、同一渠道账号，

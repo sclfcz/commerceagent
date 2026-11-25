@@ -892,7 +892,8 @@ export function createOrgStore(database: Database) {
         .immediate();
     },
 
-    // TODO(P3): Invalidate affected runners after membership and role changes.
+    // Callers must wrap this in `mutateOrgAroundRuntimeQuiesce()` so warm
+    // Runners whose member identity changed stop before the commit.
     updateOrgMemberAsActor(
       orgId: string,
       actorId: string,

@@ -13559,6 +13559,15 @@ export function listAgentsByFolder(folder: string): SubAgent[] {
   return rows.map(mapAgentRow);
 }
 
+export function listAgentsByAgentProfileId(profileId: string): SubAgent[] {
+  const rows = db
+    .prepare(
+      'SELECT * FROM agents WHERE agent_profile_id = ? ORDER BY created_at DESC',
+    )
+    .all(profileId) as Array<Record<string, unknown>>;
+  return rows.map(mapAgentRow);
+}
+
 export function listAgentsByJid(chatJid: string): SubAgent[] {
   const rows = db
     .prepare('SELECT * FROM agents WHERE chat_jid = ? ORDER BY created_at DESC')
