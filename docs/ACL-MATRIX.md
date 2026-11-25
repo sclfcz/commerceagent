@@ -199,6 +199,34 @@ read-only 投影按 host-issued turn ID 精确匹配当前或已接纳的 queued
 `/api/memory/global` 只要求有效登录，但无论角色均返回 410；它们不提供旧文件读取
 或兼容写入能力。
 
+### 4.7 组织业务能力与 member 运行身份
+
+组织可以登记业务能力（`org_capabilities`），岗位持有能力授予
+（`org_roles.capability_grants`）。授权边界：
+
+- 登记、停用、删除能力与改写岗位授予要求 `org.manage`；授予者只能授出自己持有的
+  能力，非通配授予必须指向同组织 active 能力。内置岗位可以改授予，不能改权限点。
+- 成员的 IM 原生发送者绑定要求 `org.members.manage`；本人可以只读自己的绑定。
+- 团队组织不能登记或授予 `host_skill`，个人组织可以。
+
+生效能力 = 平台层 `resolveEffectiveAgentProfile()` ∩ 组织登记 ∩ 身份授予。
+按 kind 独立激活：某类能力一项都没登记时完全透传；登记任意一项后该类成为白名单。
+因此零登记组织的生效策略、identity hash 与 ContainerInput 与引入组织能力前完全
+一致。整个 MCP Server 未授权时不挂载；已登记但未授予的工具进入 SDK
+`disallowedTools`。Runner 内置工具与 SDK 内建工具不经过该层。
+
+`run_as=member` 的 Profile 只能绑定到会话（`agents.agent_profile_id`），不能绑定
+工作区、IM 默认挂载或定时任务。运行 actor：
+
+- Web/Runtime Session：会话创建人 `agents.created_by`。
+- IM 私聊：`channel_account_id` + 原生 sender ID 对应的
+  `org_member_im_identities`。
+- 定时任务：固定服务身份；任务创建与修改时显式校验。
+- 无 actor：本轮拒绝，不回退 `service`。
+
+会话级 Profile 选择要求会话创建人或工作区 owner，Profile 与会话同组织，并要求
+会话是 `conversation` 类型且调用者持有 Profile 的 `agent.use`。
+
 ## 5. 工作区与 Session 渠道绑定
 
 写操作统一要求目标工作区 Modify，同时校验 IM Chat 属于同一用户、同一渠道账号，

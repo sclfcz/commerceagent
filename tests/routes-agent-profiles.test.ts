@@ -1901,3 +1901,124 @@ describe('模型配置续接准入', () => {
     ).toBe(verified.id);
   });
 });
+
+describe('organization run identity on AgentProfile routes', () => {
+  const userId = 'routes-agent-user';
+  const orgId = `personal:${userId}`;
+
+  beforeAll(() => {
+    const skillDir = path.join(tmpDataDir, 'skills', userId, 'writer');
+    fs.mkdirSync(skillDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(skillDir, 'SKILL.md'),
+      '---\nname: writer\ndescription: writer\n---\n',
+    );
+    db.getOrgStore().createOrgCapability(orgId, {
+      kind: 'skill',
+      ref: 'skill:writer',
+      risk: 'read',
+    });
+  });
+
+  test('accepts registered service grants and rejects unregistered ones', async () => {
+    const accepted = await routes.request('/', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Service Agent',
+        runtime_policy: { skills: { mode: 'custom', ids: ['writer'] } },
+        service_grants: ['skill:writer'],
+      }),
+    });
+    expect(accepted.status).toBe(201);
+    const created = (await accepted.json()).profile;
+    expect(created.run_as).toBe('service');
+    expect(created.service_grants).toEqual(['skill:writer']);
+
+    const rejected = await routes.request('/', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Bad Agent',
+        service_grants: ['skill:missing'],
+      }),
+    });
+    expect(rejected.status).toBe(400);
+  });
+
+  test('member profiles carry no service grants', async () => {
+    const rejected = await routes.request('/', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Member Agent',
+        run_as: 'member',
+        service_grants: ['skill:writer'],
+      }),
+    });
+    expect(rejected.status).toBe(400);
+
+    const created = await routes.request('/', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'Member Agent', run_as: 'member' }),
+    });
+    expect(created.status).toBe(201);
+    const profile = (await created.json()).profile;
+    expect(profile.run_as).toBe('member');
+    expect(profile.service_grants).toEqual([]);
+
+    // Switching back to service derives grants from the policy instead of
+    // keeping the empty member list.
+    const patched = await routes.request(`/${profile.id}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        run_as: 'service',
+        service_grants: ['skill:writer'],
+      }),
+    });
+    expect(patched.status).toBe(200);
+    expect((await patched.json()).profile.run_as).toBe('service');
+  });
+
+  test('the capability preview annotates the organization ceiling', async () => {
+    const created = await routes.request('/', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Preview Agent',
+        runtime_policy: {
+          skills: { mode: 'custom', ids: ['writer'] },
+        },
+        service_grants: [],
+      }),
+    });
+    expect(created.status).toBe(201);
+    const profile = (await created.json()).profile;
+
+    const preview = await routes.request(
+      `/${profile.id}/effective-capabilities`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({}),
+      },
+    );
+    expect(preview.status).toBe(200);
+    const body = await preview.json();
+    expect(body.preview.org).toMatchObject({
+      active: true,
+      managedKinds: ['skill'],
+      runAs: 'service',
+    });
+    const writer = body.preview.skills.entries.find(
+      (entry: { id: string; source: string }) =>
+        entry.id === 'writer' && entry.source === 'managed',
+    );
+    expect(writer).toMatchObject({
+      available: false,
+      unavailableReason: 'not_granted',
+    });
+  });
+});

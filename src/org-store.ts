@@ -2,6 +2,12 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 
 import type { Database } from 'better-sqlite3';
 
+import {
+  capabilityGrantCovers,
+  normalizeCapabilityGrantList,
+  parseOrgCapabilityRef,
+} from './org-capability-refs.js';
+
 const PERSONAL_ORG_PREFIX = 'personal:';
 export const ORG_INVITE_CODE_PREFIX = 'org-';
 const ORG_INVITE_STATE_PREFIX = 'org-invite:';
@@ -60,6 +66,38 @@ export interface OrgMember {
   status: string;
   created_at: string;
   updated_at: string;
+}
+
+export type OrgCapabilityKind = 'mcp_server' | 'mcp_tool' | 'skill';
+export type OrgCapabilityRisk = 'read' | 'write' | 'money';
+export type OrgCapabilityStatus = 'active' | 'disabled';
+
+export interface OrgCapability {
+  id: string;
+  org_id: string;
+  kind: OrgCapabilityKind;
+  ref: string;
+  risk: OrgCapabilityRisk;
+  status: OrgCapabilityStatus;
+}
+
+export interface OrgMemberImIdentity {
+  org_id: string;
+  user_id: string;
+  channel_account_id: string;
+  native_sender_id: string;
+}
+
+const CAPABILITY_COLUMNS = 'id, org_id, kind, ref, risk, status';
+
+function kindForCapabilityRef(
+  ref: string,
+): 'mcp_server' | 'mcp_tool' | 'skill' | null {
+  const parsed = parseOrgCapabilityRef(ref);
+  if (!parsed || parsed.wildcard) return null;
+  // The table's kind check has three values; host skills share `skill`.
+  if (parsed.kind === 'host_skill') return 'skill';
+  return parsed.kind;
 }
 
 type OrgRoleRow = Omit<
@@ -238,9 +276,9 @@ function insertBuiltinRoles(database: Database, orgId?: string): void {
   const params = orgId === undefined ? [] : [orgId];
   database
     .prepare(
-      `WITH templates(key, name, permissions) AS (VALUES (?, ?, ?), (?, ?, ?), (?, ?, ?), (?, ?, ?))
+      `WITH templates(key, name, permissions, grants) AS (VALUES (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?), (?, ?, ?, ?))
      INSERT INTO org_roles (id, org_id, key, name, permissions, capability_grants, is_builtin)
-     SELECT o.id || ':' || r.key, o.id, r.key, r.name, r.permissions, '[]', 1
+     SELECT o.id || ':' || r.key, o.id, r.key, r.name, r.permissions, r.grants, 1
      FROM organizations o CROSS JOIN templates r
      ${filter}
      ON CONFLICT (org_id, key) DO NOTHING`,
@@ -250,6 +288,11 @@ function insertBuiltinRoles(database: Database, orgId?: string): void {
         key,
         name,
         JSON.stringify(permissions),
+        JSON.stringify(
+          key === 'owner' || key === 'admin'
+            ? ['host_skill:*', 'mcp:*', 'skill:*']
+            : [],
+        ),
       ]),
       ...params,
     );
@@ -572,6 +615,161 @@ export function createOrgStore(database: Database) {
           .run({ orgId, userId }).changes > 0
       );
     },
+    listOrgCapabilities(orgId: string): OrgCapability[] {
+      return database
+        .prepare(
+          `SELECT ${CAPABILITY_COLUMNS} FROM org_capabilities
+           WHERE org_id = ? ORDER BY ref`,
+        )
+        .all(orgId) as OrgCapability[];
+    },
+    listActiveOrgCapabilities(orgId: string): OrgCapability[] {
+      return database
+        .prepare(
+          `SELECT ${CAPABILITY_COLUMNS} FROM org_capabilities
+           WHERE org_id = ? AND status = 'active' ORDER BY ref`,
+        )
+        .all(orgId) as OrgCapability[];
+    },
+    getOrgCapability(id: string): OrgCapability | undefined {
+      return database
+        .prepare(
+          `SELECT ${CAPABILITY_COLUMNS} FROM org_capabilities WHERE id = ?`,
+        )
+        .get(id) as OrgCapability | undefined;
+    },
+    createOrgCapability(
+      orgId: string,
+      input: {
+        kind: OrgCapabilityKind;
+        ref: string;
+        risk: OrgCapabilityRisk;
+      },
+    ): OrgCapability | 'capability_exists' | 'invalid_ref' {
+      const parsed = parseOrgCapabilityRef(input.ref);
+      if (!parsed || parsed.wildcard) return 'invalid_ref';
+      const expectedKind = kindForCapabilityRef(parsed.ref);
+      if (!expectedKind || expectedKind !== input.kind) return 'invalid_ref';
+      const id = randomUUID();
+      const result = database
+        .prepare(
+          `INSERT INTO org_capabilities (id, org_id, kind, ref, risk)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT (org_id, kind, ref) DO NOTHING`,
+        )
+        .run(id, orgId, input.kind, parsed.ref, input.risk);
+      if (!result.changes) return 'capability_exists';
+      return store.getOrgCapability(id)!;
+    },
+    updateOrgCapability(
+      orgId: string,
+      id: string,
+      patch: { risk?: OrgCapabilityRisk; status?: OrgCapabilityStatus },
+    ): OrgCapability | undefined {
+      const result = database
+        .prepare(
+          `UPDATE org_capabilities
+           SET risk = COALESCE(?, risk), status = COALESCE(?, status)
+           WHERE org_id = ? AND id = ?`,
+        )
+        .run(patch.risk ?? null, patch.status ?? null, orgId, id);
+      return result.changes ? store.getOrgCapability(id) : undefined;
+    },
+    deleteOrgCapability(orgId: string, id: string): boolean {
+      return (
+        database
+          .prepare('DELETE FROM org_capabilities WHERE org_id = ? AND id = ?')
+          .run(orgId, id).changes > 0
+      );
+    },
+    listActiveOrgMemberIdsWithPermission(
+      orgId: string,
+      permission: string,
+    ): string[] {
+      return (
+        database
+          .prepare(
+            `SELECT m.user_id FROM org_members m
+             JOIN org_roles r ON r.org_id = m.org_id AND r.id = m.role_id
+             JOIN users u ON u.id = m.user_id AND u.status = 'active'
+             JOIN organizations o ON o.id = m.org_id AND o.status = 'active'
+             WHERE m.org_id = ? AND m.status = 'active'
+               AND EXISTS (
+                 SELECT 1 FROM json_each(r.permissions) WHERE value = ?
+               )
+             ORDER BY m.user_id`,
+          )
+          .all(orgId, permission) as Array<{ user_id: string }>
+      ).map((row) => row.user_id);
+    },
+    listOrgMemberImIdentities(
+      orgId: string,
+      userId?: string,
+    ): OrgMemberImIdentity[] {
+      if (userId) {
+        return database
+          .prepare(
+            `SELECT org_id, user_id, channel_account_id, native_sender_id
+             FROM org_member_im_identities
+             WHERE org_id = ? AND user_id = ?
+             ORDER BY channel_account_id, native_sender_id`,
+          )
+          .all(orgId, userId) as OrgMemberImIdentity[];
+      }
+      return database
+        .prepare(
+          `SELECT org_id, user_id, channel_account_id, native_sender_id
+           FROM org_member_im_identities
+           WHERE org_id = ?
+           ORDER BY user_id, channel_account_id, native_sender_id`,
+        )
+        .all(orgId) as OrgMemberImIdentity[];
+    },
+    bindOrgMemberImIdentity(
+      orgId: string,
+      userId: string,
+      input: { channel_account_id: string; native_sender_id: string },
+    ):
+      | OrgMemberImIdentity
+      | 'identity_exists'
+      | 'account_org_mismatch'
+      | undefined {
+      const member = store.getOrgMember(orgId, userId);
+      if (!member || member.status !== 'active') return;
+      const account = database
+        .prepare('SELECT org_id FROM channel_accounts WHERE id = ?')
+        .get(input.channel_account_id) as { org_id: string | null } | undefined;
+      if (!account || account.org_id !== orgId) return 'account_org_mismatch';
+      const result = database
+        .prepare(
+          `INSERT INTO org_member_im_identities (
+             org_id, user_id, channel_account_id, native_sender_id
+           ) VALUES (?, ?, ?, ?)
+           ON CONFLICT (channel_account_id, native_sender_id) DO NOTHING`,
+        )
+        .run(orgId, userId, input.channel_account_id, input.native_sender_id);
+      if (!result.changes) return 'identity_exists';
+      return {
+        org_id: orgId,
+        user_id: userId,
+        channel_account_id: input.channel_account_id,
+        native_sender_id: input.native_sender_id,
+      };
+    },
+    removeOrgMemberImIdentity(
+      orgId: string,
+      channelAccountId: string,
+      nativeSenderId: string,
+    ): boolean {
+      return (
+        database
+          .prepare(
+            `DELETE FROM org_member_im_identities
+             WHERE org_id = ? AND channel_account_id = ? AND native_sender_id = ?`,
+          )
+          .run(orgId, channelAccountId, nativeSenderId).changes > 0
+      );
+    },
   };
 
   return {
@@ -836,6 +1034,152 @@ export function createOrgStore(database: Database) {
           )
             return 'role_in_use';
           return store.deleteOrgRole(orgId, roleId) ? 'deleted' : undefined;
+        })
+        .immediate();
+    },
+
+    createOrgCapabilityAsActor(
+      orgId: string,
+      actorId: string,
+      input: { kind: OrgCapabilityKind; ref: string; risk: OrgCapabilityRisk },
+    ): OrgCapability | 'capability_exists' | 'invalid_ref' | undefined {
+      return database
+        .transaction(() => {
+          if (!getAuthorizedRole(orgId, actorId, 'org.manage')) return;
+          const parsed = parseOrgCapabilityRef(input.ref);
+          if (!parsed || parsed.wildcard) return 'invalid_ref';
+          if (
+            parsed.managedKind === 'host_skill' &&
+            !isPersonalOrganization(orgId)
+          ) {
+            // Team organizations never receive host capabilities.
+            return 'invalid_ref';
+          }
+          return store.createOrgCapability(orgId, input);
+        })
+        .immediate();
+    },
+
+    updateOrgCapabilityAsActor(
+      orgId: string,
+      actorId: string,
+      capabilityId: string,
+      patch: { risk?: OrgCapabilityRisk; status?: OrgCapabilityStatus },
+    ): OrgCapability | undefined {
+      return database
+        .transaction(() => {
+          if (!getAuthorizedRole(orgId, actorId, 'org.manage')) return;
+          return store.updateOrgCapability(orgId, capabilityId, patch);
+        })
+        .immediate();
+    },
+
+    deleteOrgCapabilityAsActor(
+      orgId: string,
+      actorId: string,
+      capabilityId: string,
+    ): boolean {
+      return database
+        .transaction(() => {
+          if (!getAuthorizedRole(orgId, actorId, 'org.manage')) return false;
+          return store.deleteOrgCapability(orgId, capabilityId);
+        })
+        .immediate();
+    },
+
+    /**
+     * Replace a role's capability grants. Built-in roles keep their permission
+     * set but may be granted capabilities; custom roles are limited to what the
+     * grantor itself holds. Every non-wildcard grant must name an active
+     * capability registered in the same organization.
+     */
+    setRoleCapabilityGrantsAsActor(
+      orgId: string,
+      actorId: string,
+      roleId: string,
+      grants: readonly string[],
+    ): OrgRole | 'unknown_capability' | 'beyond_grantor' | undefined {
+      return database
+        .transaction(() => {
+          const grantor = getAuthorizedRole(orgId, actorId, 'org.manage');
+          const role = grantor && getOrgRole(orgId, roleId);
+          if (!grantor || !role) return;
+          const parsedGrants = grants.map((grant) =>
+            parseOrgCapabilityRef(grant),
+          );
+          if (parsedGrants.some((parsed) => !parsed))
+            return 'unknown_capability';
+          const normalized = normalizeCapabilityGrantList(
+            parsedGrants.map((parsed) => parsed!.ref),
+          );
+          for (const grant of normalized) {
+            const parsed = parseOrgCapabilityRef(grant)!;
+            if (
+              parsed.managedKind === 'host_skill' &&
+              !isPersonalOrganization(orgId)
+            )
+              return 'unknown_capability';
+            if (!parsed.wildcard) {
+              const registered = database
+                .prepare(
+                  `SELECT 1 FROM org_capabilities
+                   WHERE org_id = ? AND ref = ? AND status = 'active' LIMIT 1`,
+                )
+                .get(orgId, grant);
+              if (!registered) return 'unknown_capability';
+            }
+            if (
+              !grantor.capability_grants.some((held) =>
+                capabilityGrantCovers(held, grant),
+              )
+            )
+              return 'beyond_grantor';
+          }
+          const result = database
+            .prepare(
+              `UPDATE org_roles
+               SET capability_grants = ?, version = version + 1
+               WHERE org_id = ? AND id = ?`,
+            )
+            .run(JSON.stringify(normalized), orgId, roleId);
+          return result.changes ? getOrgRole(orgId, roleId) : undefined;
+        })
+        .immediate();
+    },
+
+    bindOrgMemberImIdentityAsActor(
+      orgId: string,
+      actorId: string,
+      userId: string,
+      input: { channel_account_id: string; native_sender_id: string },
+    ):
+      | OrgMemberImIdentity
+      | 'identity_exists'
+      | 'account_org_mismatch'
+      | undefined {
+      return database
+        .transaction(() => {
+          if (!getAuthorizedRole(orgId, actorId, 'org.members.manage')) return;
+          return store.bindOrgMemberImIdentity(orgId, userId, input);
+        })
+        .immediate();
+    },
+
+    removeOrgMemberImIdentityAsActor(
+      orgId: string,
+      actorId: string,
+      channelAccountId: string,
+      nativeSenderId: string,
+    ): boolean {
+      return database
+        .transaction(() => {
+          if (!getAuthorizedRole(orgId, actorId, 'org.members.manage'))
+            return false;
+          return store.removeOrgMemberImIdentity(
+            orgId,
+            channelAccountId,
+            nativeSenderId,
+          );
         })
         .immediate();
     },

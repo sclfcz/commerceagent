@@ -13,6 +13,7 @@ import {
   AgentProfilePromptMode,
   AgentProfilePrompts,
   AgentProfilePromptVersion,
+  AgentProfileRunAs,
   AgentProfileRuntimePolicy,
   AgentKind,
   AgentStatus,
@@ -145,7 +146,7 @@ export function getOrgMemberImIdentity(accountId: string, senderId: string) {
  * restating the number. Hardcoding it meant every schema bump edited a dozen
  * unrelated test files, which is churn that hides real assertion changes.
  */
-export const CURRENT_SCHEMA_VERSION = 72;
+export const CURRENT_SCHEMA_VERSION = 73;
 
 export function isDatabaseInitialized(): boolean {
   return Boolean(db?.open);
@@ -940,6 +941,7 @@ export function initDatabase(): void {
       prompt TEXT NOT NULL,
       status TEXT NOT NULL DEFAULT 'running',
       created_by TEXT,
+      agent_profile_id TEXT,
       created_at TEXT NOT NULL,
       completed_at TEXT,
       result_summary TEXT,
@@ -1482,6 +1484,7 @@ export function initDatabase(): void {
   ensureColumn('agents', 'root_message_id', 'TEXT');
   ensureColumn('agents', 'title_source', 'TEXT');
   ensureColumn('agents', 'last_active_at', 'TEXT');
+  ensureColumn('agents', 'agent_profile_id', 'TEXT');
 
   // Add index on target_agent_id for fast lookup of IM bindings
   db.exec(
@@ -2549,6 +2552,87 @@ export function initDatabase(): void {
       throw error;
     }
   }
+
+  // v72 -> v73: organization capabilities and run identities. The organization
+  // tables already exist from v72; this version seeds the built-in capability
+  // grants, adds the session-level Agent Profile override and re-projects
+  // identity hashes without emitting configuration-change notices.
+  if (Number(rawSchemaVersionBeforeInit ?? 0) < 73) {
+    try {
+      migrateOrgCapabilitiesAndIdentity();
+    } catch (error) {
+      closeDatabase();
+      throw error;
+    }
+  }
+}
+
+function migrateOrgCapabilitiesAndIdentity(): void {
+  db.transaction(() => {
+    ensureColumn('agents', 'agent_profile_id', 'TEXT');
+    db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_agents_agent_profile ON agents(agent_profile_id)',
+    );
+    // The store manager and tenant administrator may grant every registered
+    // business capability; operators and support start empty and are granted
+    // explicitly. Existing deliberate edits are preserved.
+    db.prepare(
+      `UPDATE org_roles
+       SET capability_grants = ?, version = version + 1
+       WHERE key IN ('owner', 'admin') AND capability_grants = '[]'`,
+    ).run(JSON.stringify(['host_skill:*', 'mcp:*', 'skill:*']));
+
+    const profiles = db.prepare('SELECT * FROM agent_profiles').all() as Array<
+      Record<string, unknown>
+    >;
+    const updateProfile = db.prepare(
+      'UPDATE agent_profiles SET identity_hash = ? WHERE id = ?',
+    );
+    const changed: Array<{ profileId: string; previousHash: string }> = [];
+    for (const row of profiles) {
+      const profile = mapAgentProfileRow(row);
+      const nextHash = computeAgentProfileIdentityHash(
+        profile,
+        profile.runtime_policy,
+        profile.name,
+        profile.model_config_id,
+      );
+      if (nextHash === row.identity_hash) continue;
+      updateProfile.run(nextHash, profile.id);
+      changed.push({
+        profileId: profile.id,
+        previousHash: String(row.identity_hash ?? ''),
+      });
+    }
+    // A hash that only changed format must not surface as a configuration
+    // change on the next turn, so sessions that recorded the previous
+    // projection are re-projected with the profile.
+    const updateSession = db.prepare(
+      `UPDATE sessions SET identity_hash = ?
+       WHERE agent_profile_id = ? AND identity_hash = ?`,
+    );
+    const updateRuntimeSession = db.prepare(
+      `UPDATE workspace_runtime_sessions SET identity_hash = ?
+       WHERE agent_profile_id = ? AND identity_hash = ?`,
+    );
+    for (const entry of changed) {
+      const profile = getAgentProfile(entry.profileId);
+      if (!profile) continue;
+      updateSession.run(
+        profile.identity_hash,
+        entry.profileId,
+        entry.previousHash,
+      );
+      updateRuntimeSession.run(
+        profile.identity_hash,
+        entry.profileId,
+        entry.previousHash,
+      );
+    }
+    db.prepare(
+      'INSERT OR REPLACE INTO router_state (key, value) VALUES (?, ?)',
+    ).run('schema_version', String(CURRENT_SCHEMA_VERSION));
+  }).immediate();
 }
 
 const ORG_RESOURCE_OWNERS = [
@@ -8943,6 +9027,29 @@ export function getAgentProfilePromptVersion(
   return row ? mapAgentProfilePromptVersionRow(row) : undefined;
 }
 
+function normalizeGrantList(grants: string[]): string[] {
+  return [
+    ...new Set(grants.map((grant) => grant.trim()).filter(Boolean)),
+  ].sort();
+}
+
+function parseServiceGrantsColumn(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return raw.filter((entry): entry is string => typeof entry === 'string');
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed)
+        ? parsed.filter((entry): entry is string => typeof entry === 'string')
+        : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
 function mapAgentProfileRow(row: Record<string, unknown>): AgentProfile {
   const name = String(row.name);
   const persistedIncludeClaudePreset =
@@ -8975,6 +9082,8 @@ function mapAgentProfileRow(row: Record<string, unknown>): AgentProfile {
       typeof row.avatar_color === 'string' ? row.avatar_color : null,
     avatar_url: typeof row.avatar_url === 'string' ? row.avatar_url : null,
     model_config_id: modelConfigId,
+    run_as: row.run_as === 'member' ? 'member' : 'service',
+    service_grants: parseServiceGrantsColumn(row.service_grants),
     runtime_policy: runtimePolicy,
     identity_hash: String(
       row.identity_hash ??
@@ -9348,6 +9457,9 @@ export function createAgentProfile(input: {
   avatarEmoji?: string | null;
   avatarColor?: string | null;
   modelConfigId?: string | null;
+  runAs?: AgentProfileRunAs;
+  /** Omit to derive from the runtime policy; pass [] to grant nothing. */
+  serviceGrants?: string[];
   runtimePolicy?: RuntimePolicyInput | AgentProfileRuntimePolicy | null;
 }): AgentProfile {
   const now = new Date().toISOString();
@@ -9374,9 +9486,10 @@ export function createAgentProfile(input: {
       `INSERT INTO agent_profiles (
         id, owner_user_id, name,
         identity_prompt, soul_prompt, agents_prompt, tools_prompt, prompt_mode,
-        include_claude_preset, avatar_emoji, avatar_color, model_config_id, runtime_policy, identity_hash, version,
+        include_claude_preset, avatar_emoji, avatar_color, model_config_id,
+        run_as, service_grants, runtime_policy, identity_hash, version,
         is_default, status, created_at, updated_at, org_id
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 'active', ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 'active', ?, ?, ?)`,
     ).run(
       id,
       input.ownerUserId,
@@ -9390,13 +9503,21 @@ export function createAgentProfile(input: {
       input.avatarEmoji ?? null,
       input.avatarColor ?? null,
       input.modelConfigId ?? null,
+      input.runAs ?? 'service',
+      JSON.stringify(
+        normalizeGrantList(
+          input.serviceGrants ??
+            parseServiceGrantsColumn(
+              serializeProfileServiceGrants(runtimePolicy),
+            ),
+        ),
+      ),
       runtimePolicyJson,
       identityHash,
       now,
       now,
       input.orgId ?? null,
     );
-    syncProfileServiceGrants(id, runtimePolicy);
     insertAgentProfilePromptVersionSnapshot({
       profileId: id,
       version: 1,
@@ -9425,6 +9546,8 @@ export function updateAgentProfile(
     avatarColor?: string | null;
     avatarUrl?: string | null;
     modelConfigId?: string | null;
+    runAs?: AgentProfileRunAs;
+    serviceGrants?: string[];
     runtimePolicy?: RuntimePolicyInput | AgentProfileRuntimePolicy | null;
     changeSource?: AgentProfilePromptVersion['change_source'];
     restoredFromVersion?: number | null;
@@ -9466,6 +9589,20 @@ export function updateAgentProfile(
     updates.modelConfigId === undefined
       ? existing.model_config_id
       : updates.modelConfigId;
+  const nextRunAs = updates.runAs ?? existing.run_as;
+  const nextServiceGrants =
+    updates.serviceGrants !== undefined
+      ? normalizeGrantList(updates.serviceGrants)
+      : updates.runtimePolicy !== undefined
+        ? normalizeGrantList(
+            parseServiceGrantsColumn(
+              serializeProfileServiceGrants(nextRuntimePolicy),
+            ),
+          )
+        : existing.service_grants;
+  const grantsChanged =
+    JSON.stringify(nextServiceGrants) !==
+    JSON.stringify(existing.service_grants);
   const nextHash = computeAgentProfileIdentityHash(
     nextPrompts,
     nextRuntimePolicy,
@@ -9479,13 +9616,16 @@ export function updateAgentProfile(
     nextPrompts.agents_prompt !== existing.agents_prompt ||
     nextPrompts.tools_prompt !== existing.tools_prompt ||
     nextPrompts.prompt_mode !== existing.prompt_mode;
-  const nextVersion = identityChanged ? existing.version + 1 : existing.version;
+  const configChanged =
+    identityChanged || grantsChanged || nextRunAs !== existing.run_as;
+  const nextVersion = configChanged ? existing.version + 1 : existing.version;
   const now = new Date().toISOString();
   db.transaction(() => {
     db.prepare(
       `UPDATE agent_profiles
        SET name = ?, identity_prompt = ?, soul_prompt = ?, agents_prompt = ?, tools_prompt = ?,
            prompt_mode = ?, include_claude_preset = ?, avatar_emoji = ?, avatar_color = ?, avatar_url = ?, model_config_id = ?,
+           run_as = ?, service_grants = ?,
            runtime_policy = ?, identity_hash = ?, version = ?, updated_at = ?
        WHERE id = ? AND owner_user_id = ? AND status = 'active'`,
     ).run(
@@ -9500,6 +9640,8 @@ export function updateAgentProfile(
       nextAvatarColor,
       nextAvatarUrl,
       nextModelConfigId,
+      nextRunAs,
+      JSON.stringify(nextServiceGrants),
       serializeAgentProfileRuntimePolicy(nextRuntimePolicy),
       nextHash,
       nextVersion,
@@ -9507,9 +9649,6 @@ export function updateAgentProfile(
       profileId,
       ownerUserId,
     );
-    if (updates.runtimePolicy !== undefined) {
-      syncProfileServiceGrants(profileId, nextRuntimePolicy);
-    }
     // Configuration versions also advance for name, capability-policy and
     // model binding changes.
     // Prompt history, however, is a history of the four prompt sections and
@@ -9567,6 +9706,13 @@ export function assignWorkspaceAgentProfile(
 ): void {
   const now = new Date().toISOString();
   db.transaction(() => {
+    const target = getAgentProfile(profileId);
+    if (target?.run_as === 'member') {
+      // A workspace has no per-turn actor; member profiles are session-only.
+      throw new Error(
+        'Member-type AgentProfile cannot be bound to a workspace',
+      );
+    }
     const home = db
       .prepare(
         `SELECT created_by
@@ -9741,7 +9887,17 @@ export function peekAgentProfileForWorkspace(
 export function getAgentProfileForWorkspace(
   groupFolder: string,
   ownerUserId?: string | null,
+  runtimeAgentId?: string | null,
 ): AgentProfile | undefined {
+  // A session-level selection wins over the workspace binding; member run
+  // identities exist only at this level.
+  if (runtimeAgentId) {
+    const sessionProfileId = getSessionAgentProfileId(runtimeAgentId);
+    if (sessionProfileId) {
+      const sessionProfile = getAgentProfile(sessionProfileId);
+      if (sessionProfile?.status === 'active') return sessionProfile;
+    }
+  }
   const home = db
     .prepare(
       `SELECT created_by
@@ -13342,8 +13498,8 @@ export function checkLoginRateLimitFromAudit(
 
 export function createAgent(agent: SubAgent): void {
   db.prepare(
-    `INSERT INTO agents (id, group_folder, chat_jid, name, prompt, status, kind, created_by, created_at, completed_at, result_summary, spawned_from_jid, source_kind, thread_id, root_message_id, title_source, last_active_at, last_im_jid)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO agents (id, group_folder, chat_jid, name, prompt, status, kind, created_by, agent_profile_id, created_at, completed_at, result_summary, spawned_from_jid, source_kind, thread_id, root_message_id, title_source, last_active_at, last_im_jid)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     agent.id,
     agent.group_folder,
@@ -13353,6 +13509,7 @@ export function createAgent(agent: SubAgent): void {
     agent.status,
     agent.kind || 'task',
     agent.created_by ?? null,
+    agent.agent_profile_id ?? null,
     agent.created_at,
     agent.completed_at ?? null,
     agent.result_summary ?? null,
@@ -13372,6 +13529,25 @@ export function getAgent(id: string): SubAgent | undefined {
     | undefined;
   if (!row) return undefined;
   return mapAgentRow(row);
+}
+
+/** Session-level AgentProfile selection (member profiles live only here). */
+export function setSessionAgentProfileId(
+  agentId: string,
+  profileId: string | null,
+): boolean {
+  return (
+    db
+      .prepare('UPDATE agents SET agent_profile_id = ? WHERE id = ?')
+      .run(profileId, agentId).changes > 0
+  );
+}
+
+export function getSessionAgentProfileId(agentId: string): string | null {
+  const row = db
+    .prepare('SELECT agent_profile_id FROM agents WHERE id = ?')
+    .get(agentId) as { agent_profile_id: string | null } | undefined;
+  return row?.agent_profile_id ?? null;
 }
 
 export function listAgentsByFolder(folder: string): SubAgent[] {
@@ -13590,6 +13766,8 @@ function mapAgentRow(row: Record<string, unknown>): SubAgent {
     status: (row.status as AgentStatus) || 'running',
     kind: (row.kind as AgentKind) || 'task',
     created_by: typeof row.created_by === 'string' ? row.created_by : null,
+    agent_profile_id:
+      typeof row.agent_profile_id === 'string' ? row.agent_profile_id : null,
     created_at: String(row.created_at),
     completed_at:
       typeof row.completed_at === 'string' ? row.completed_at : null,

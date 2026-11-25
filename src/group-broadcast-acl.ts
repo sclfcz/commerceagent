@@ -48,16 +48,10 @@ export function getGroupAllowedUserIds(chatJid: string): Set<string> | null {
   const attributionJid = boundJid ?? baseChatJid;
   const orgId = readResourceOrgId('group', attributionJid);
   if (orgId && !isPersonalOrgId(orgId)) {
-    const store = getOrgStore();
-    const audience = store
-      .listOrgMembers(orgId)
-      .filter((member) => member.status === 'active')
-      .filter((member) =>
-        store
-          .getActiveMemberRole(orgId, member.user_id)
-          ?.permissions.includes('workspace.use'),
-      )
-      .map((member) => member.user_id);
+    const audience = getOrgStore().listActiveOrgMemberIdsWithPermission(
+      orgId,
+      'workspace.use',
+    );
     return audience.length ? new Set(audience) : null;
   }
 

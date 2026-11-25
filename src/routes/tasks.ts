@@ -26,6 +26,7 @@ import {
   getActiveTaskRunForTask,
   getTaskRunsForTask,
   getRegisteredGroup,
+  getAgentProfileForWorkspace,
   getAllRegisteredGroups,
   getOrgStore,
   getUserHomeGroup,
@@ -53,6 +54,17 @@ import {
 import { getSystemSettings } from '../runtime-config.js';
 
 const tasksRoutes = new Hono<{ Variables: Variables }>();
+
+/** Scheduled runs have no interactive actor, so member profiles are refused. */
+function memberProfileTaskError(
+  folder: string,
+  ownerUserId?: string | null,
+): string | null {
+  const profile = getAgentProfileForWorkspace(folder, ownerUserId ?? null);
+  return profile?.run_as === 'member'
+    ? '定时任务使用服务身份运行，不能使用 member 型智能体'
+    : null;
+}
 
 function manageableOrgIds(authUser: AuthUser): string[] {
   return getOrgStore()
@@ -244,6 +256,14 @@ tasksRoutes.post('/', authMiddleware, async (c) => {
       { error: 'Insufficient permissions for host execution mode' },
       403,
     );
+  }
+
+  const memberProfileError = memberProfileTaskError(
+    groupFolder,
+    group.created_by,
+  );
+  if (memberProfileError) {
+    return c.json({ error: memberProfileError }, 400);
   }
 
   // Only admin can create script tasks
@@ -645,6 +665,15 @@ tasksRoutes.patch('/:id', authMiddleware, async (c) => {
         400,
       );
     }
+  }
+
+  const existingGroup = getRegisteredGroup(existing.chat_jid);
+  const memberProfileError = memberProfileTaskError(
+    existing.group_folder,
+    existingGroup?.created_by,
+  );
+  if (memberProfileError) {
+    return c.json({ error: memberProfileError }, 400);
   }
 
   const mutation = updateTaskWithRevision(id, expectedRevision, patchData);

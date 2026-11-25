@@ -6,13 +6,15 @@ import type { Variables } from '../web-context.js';
 import { getWebDeps } from '../web-context.js';
 import { authMiddleware } from '../middleware/auth.js';
 import { canAccessGroup, canModifyGroup } from '../web-context.js';
-import { can, resourcesShareOrg } from '../org-acl.js';
+import { can, getResourceOrgId, resourcesShareOrg } from '../org-acl.js';
 import {
   clearSessionChannelOwner,
   getRegisteredGroup,
   getAllRegisteredGroups,
   listAgentsByJid,
   getAgent,
+  getAgentProfile,
+  setSessionAgentProfileId,
   deleteAgent,
   updateAgentStatus,
   createAgent,
@@ -679,6 +681,71 @@ router.patch('/:jid/agents/:agentId', authMiddleware, async (c) => {
 
   logger.info({ agentId, jid, name, userId: user.id }, 'Agent renamed');
   return c.json({ success: true });
+});
+
+// PUT /api/groups/:jid/agents/:agentId/agent-profile — session-level AgentProfile
+// selection. Member-type profiles exist only here: a workspace has no per-turn
+// actor, while a runtime session resolves one from its creator or IM sender.
+router.put('/:jid/agents/:agentId/agent-profile', authMiddleware, async (c) => {
+  const jid = decodeURIComponent(c.req.param('jid'));
+  const agentId = c.req.param('agentId');
+  const user = c.get('user');
+
+  const group = getRegisteredGroup(jid);
+  if (!group) return c.json({ error: 'Group not found' }, 404);
+  if (!canAccessGroup(user, { ...group, jid })) {
+    return c.json({ error: 'Group not found' }, 404);
+  }
+  const agent = getAgent(agentId);
+  if (!agent || agent.chat_jid !== jid) {
+    return c.json({ error: 'Agent not found' }, 404);
+  }
+  if (
+    agent.created_by !== user.id &&
+    !canModifyGroup(user, { ...group, jid })
+  ) {
+    return c.json(
+      { error: 'Only the session creator or workspace owner can switch Agent' },
+      403,
+    );
+  }
+
+  const body = await c.req.json().catch(() => ({}));
+  const profileId = (body as { agent_profile_id?: unknown }).agent_profile_id;
+  if (profileId !== null && typeof profileId !== 'string') {
+    return c.json({ error: 'agent_profile_id is required' }, 400);
+  }
+  if (profileId === null) {
+    // TODO(P3): invalidate a warm runner whose session identity changed.
+    setSessionAgentProfileId(agentId, null);
+    return c.json({ success: true, agent_profile_id: null });
+  }
+
+  const profile = getAgentProfile(profileId);
+  if (
+    !profile ||
+    profile.status !== 'active' ||
+    !can(user, { type: 'profile', id: profile.id }, 'agent.use') ||
+    getResourceOrgId({ type: 'profile', id: profile.id }) !==
+      getResourceOrgId({ type: 'group', id: jid })
+  ) {
+    return c.json({ error: '智能体配置不存在' }, 404);
+  }
+  if (profile.run_as === 'member' && agent.kind !== 'conversation') {
+    return c.json({ error: 'member 型智能体只能绑定到对话会话' }, 400);
+  }
+  // TODO(P3): invalidate a warm runner whose session identity changed.
+  setSessionAgentProfileId(agentId, profile.id);
+  logger.info(
+    { agentId, jid, agentProfileId: profile.id, userId: user.id },
+    'Session AgentProfile switched',
+  );
+  return c.json({
+    success: true,
+    agent_profile_id: profile.id,
+    agent_profile_name: profile.name,
+    run_as: profile.run_as,
+  });
 });
 
 // PATCH /api/groups/:jid/sessions/:sessionId — rename a workspace session

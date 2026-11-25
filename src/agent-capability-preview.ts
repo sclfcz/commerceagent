@@ -28,6 +28,7 @@ import {
   HOST_CLAUDE_NATIVE_FILES,
   HOST_CLAUDE_SETTINGS_FILES,
 } from './claude-context-resolver.js';
+import type { OrgEffectiveCapabilities } from './org-effective-capabilities.js';
 import type { AgentProfile, RegisteredGroup } from './types.js';
 
 export type CapabilityLayerSource =
@@ -45,7 +46,10 @@ export interface EffectiveCapabilityEntry {
   source: CapabilityLayerSource;
   overrides: CapabilityLayerSource[];
   available: boolean;
-  unavailableReason?: 'system_admin_only';
+  unavailableReason?:
+    | 'system_admin_only'
+    | 'org_not_registered'
+    | 'not_granted';
 }
 
 export interface AgentCapabilityPreview {
@@ -76,6 +80,14 @@ export interface AgentCapabilityPreview {
     entries: EffectiveCapabilityEntry[];
     conflicts: string[];
   };
+  org: {
+    active: boolean;
+    managedKinds: OrgEffectiveCapabilities['managedKinds'];
+    runAs: OrgEffectiveCapabilities['runAs'];
+    actorRole: OrgEffectiveCapabilities['actorRole'];
+    blocked: OrgEffectiveCapabilities['blocked'];
+    disallowedTools: string[];
+  } | null;
   notes: string[];
 }
 
@@ -137,8 +149,20 @@ export function buildAgentCapabilityPreview(options: {
   profile: AgentProfile;
   workspace?: { jid: string; group: RegisteredGroup };
   ownerRole?: 'admin' | 'member';
+  /** Organization ceiling already applied to `profile`. */
+  orgGate?: OrgEffectiveCapabilities | null;
 }): AgentCapabilityPreview {
   const { profile, workspace } = options;
+  const orgGate = options.orgGate ?? null;
+  const orgBlocked = new Map(
+    (orgGate?.blocked ?? []).map((blocked) => [blocked.ref, blocked] as const),
+  );
+  const orgAllowedServers = orgGate?.managedMcpServers
+    ? {
+        system: new Set(orgGate.managedMcpServers.system),
+        user: new Set(orgGate.managedMcpServers.user),
+      }
+    : null;
   const policy = profile.runtime_policy;
   const externalClaudeDir = getEffectiveExternalDir();
   const workspaceDir = workspace
@@ -182,13 +206,37 @@ export function buildAgentCapabilityPreview(options: {
     managedPolicy: policy.skills,
     hostPolicy: hostSkillPolicy,
   });
-  const skills = {
-    entries: skillManifest.selected.map((skill) => ({
+  const blockedSkillEntries: EffectiveCapabilityEntry[] = (
+    orgGate?.blocked ?? []
+  )
+    .filter(
+      (blocked) => blocked.kind === 'skill' || blocked.kind === 'host_skill',
+    )
+    .map((blocked) => ({
+      id: blocked.id ?? blocked.ref,
+      source:
+        blocked.kind === 'skill' ? ('managed' as const) : ('host' as const),
+      overrides: [],
+      available: false,
+      unavailableReason: blocked.reason,
+    }));
+  const skillEntries = new Map<string, EffectiveCapabilityEntry>();
+  for (const skill of skillManifest.selected) {
+    skillEntries.set(`${skill.source}:${skill.id}`, {
       id: skill.id,
       source: skill.source as CapabilityLayerSource,
       overrides: skill.overrides as CapabilityLayerSource[],
       available: true,
-    })),
+    });
+  }
+  for (const entry of blockedSkillEntries) {
+    const key = `${entry.source}:${entry.id}`;
+    if (!skillEntries.has(key)) skillEntries.set(key, entry);
+  }
+  const skills = {
+    entries: [...skillEntries.values()].sort((left, right) =>
+      left.id.localeCompare(right.id),
+    ),
     conflicts: skillManifest.conflicts,
   };
 
@@ -201,25 +249,52 @@ export function buildAgentCapabilityPreview(options: {
   const restrictedSystemIds = new Set(
     allowAdminOnlySystemMcp ? [] : managedMcpLayers.restrictedSystemIds,
   );
-  let selectedSystemMcpIds: string[] = [];
-  let selectedUserMcpIds: string[] = [];
-  if (policy.mcp.mode === 'inherit') {
-    selectedSystemMcpIds = Object.keys(managedMcpLayers.system);
-    selectedUserMcpIds = Object.keys(managedMcpLayers.user);
-  } else if (policy.mcp.mode === 'custom') {
-    for (const reference of policy.mcp.ids) {
+  const orgAllowsServer = (scope: 'system' | 'user', id: string) =>
+    !orgAllowedServers || orgAllowedServers[scope].has(id);
+  const selectedSystemMcpIds: string[] = [];
+  const selectedUserMcpIds: string[] = [];
+  const blockedSystemMcpIds: string[] = [];
+  const blockedUserMcpIds: string[] = [];
+  if (policy.mcp.mode === 'inherit' || policy.mcp.mode === 'custom') {
+    const references =
+      policy.mcp.mode === 'inherit'
+        ? [
+            ...Object.keys(managedMcpLayers.system).map((id) => `system:${id}`),
+            ...Object.keys(managedMcpLayers.user),
+          ]
+        : policy.mcp.ids;
+    for (const reference of references) {
       const parsed = parseManagedMcpReference(reference);
       if (
-        Object.prototype.hasOwnProperty.call(
+        !Object.prototype.hasOwnProperty.call(
           managedMcpLayers[parsed.scope],
           parsed.id,
         )
-      ) {
-        if (parsed.scope === 'system') selectedSystemMcpIds.push(parsed.id);
-        else selectedUserMcpIds.push(parsed.id);
+      )
+        continue;
+      const allowed = orgAllowsServer(parsed.scope, parsed.id);
+      if (parsed.scope === 'system') {
+        (allowed ? selectedSystemMcpIds : blockedSystemMcpIds).push(parsed.id);
+      } else {
+        (allowed ? selectedUserMcpIds : blockedUserMcpIds).push(parsed.id);
       }
     }
   }
+  const manifestManagedLayers = orgAllowedServers
+    ? {
+        ...managedMcpLayers,
+        system: Object.fromEntries(
+          Object.entries(managedMcpLayers.system).filter(([id]) =>
+            orgAllowsServer('system', id),
+          ),
+        ),
+        user: Object.fromEntries(
+          Object.entries(managedMcpLayers.user).filter(([id]) =>
+            orgAllowsServer('user', id),
+          ),
+        ),
+      }
+    : managedMcpLayers;
   const mcpLayers: Array<{
     source: CapabilityLayerSource;
     ids: string[];
@@ -253,6 +328,27 @@ export function buildAgentCapabilityPreview(options: {
     unavailableReason: 'system_admin_only',
   });
   mcpLayers.push({ source: 'user', ids: selectedUserMcpIds });
+  const pushBlockedServers = (source: 'system' | 'user', ids: string[]) => {
+    const byReason = new Map<'org_not_registered' | 'not_granted', string[]>();
+    for (const id of ids) {
+      if (source === 'system' && restrictedSystemIds.has(id)) continue;
+      const reason =
+        orgBlocked.get(`mcp:${source}:${id}`)?.reason ?? 'org_not_registered';
+      const bucket = byReason.get(reason) ?? [];
+      bucket.push(id);
+      byReason.set(reason, bucket);
+    }
+    for (const [reason, bucket] of byReason) {
+      mcpLayers.push({
+        source,
+        ids: bucket,
+        available: false,
+        unavailableReason: reason,
+      });
+    }
+  };
+  pushBlockedServers('system', blockedSystemMcpIds);
+  pushBlockedServers('user', blockedUserMcpIds);
   const pluginMcpDefinitions =
     policy.mcp.mode === 'inherit'
       ? loadPluginMcpDefinitions(enabledPlugins)
@@ -260,11 +356,11 @@ export function buildAgentCapabilityPreview(options: {
   mcpLayers.push({ source: 'plugin', ids: Object.keys(pluginMcpDefinitions) });
   const mcp = mergeLayers(mcpLayers);
   const runtimeManagedLayers = allowAdminOnlySystemMcp
-    ? managedMcpLayers
+    ? manifestManagedLayers
     : {
-        ...managedMcpLayers,
+        ...manifestManagedLayers,
         system: Object.fromEntries(
-          Object.entries(managedMcpLayers.system).filter(
+          Object.entries(manifestManagedLayers.system).filter(
             ([id]) => !restrictedSystemIds.has(id),
           ),
         ),
@@ -318,6 +414,19 @@ export function buildAgentCapabilityPreview(options: {
       `有 ${restrictedSystemIds.size} 个系统 MCP 仅限管理员，普通成员智能体不会继承。`,
     );
   }
+  if (orgGate?.active) {
+    notes.push(
+      '组织已登记业务能力：只有组织登记、且当前运行身份被授予的能力才会进入运行上下文。',
+    );
+  }
+  if (orgGate && orgGate.disallowedTools.length > 0) {
+    notes.push(
+      `有 ${orgGate.disallowedTools.length} 个 MCP 工具未授予，运行时将被屏蔽。`,
+    );
+  }
+  if (orgGate?.runAs === 'member' && !orgGate.actorRole) {
+    notes.push('member 型智能体缺少组织成员身份，实际运行会被拒绝。');
+  }
 
   return {
     workspace: workspace
@@ -364,6 +473,16 @@ export function buildAgentCapabilityPreview(options: {
       ...skills,
     },
     mcp: { mode: policy.mcp.mode, manifestHash: mcpManifest.hash, ...mcp },
+    org: orgGate
+      ? {
+          active: orgGate.active,
+          managedKinds: orgGate.managedKinds,
+          runAs: orgGate.runAs,
+          actorRole: orgGate.actorRole,
+          blocked: orgGate.blocked,
+          disallowedTools: orgGate.disallowedTools,
+        }
+      : null,
     notes,
   };
 }

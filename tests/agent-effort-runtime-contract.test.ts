@@ -10,14 +10,15 @@ function read(relativePath: string): string {
 
 describe('Agent effort runtime contracts', () => {
   test('normal conversations and isolated scheduled tasks forward runtime policy', () => {
-    const main = read('src/index.ts');
+    // Both entry points share one projector for the platform + org layers.
+    const projector = read('src/container-agent-profile.ts');
     const scheduler = read('src/task-scheduler.ts');
 
-    expect(main).toMatch(
-      /function toContainerAgentProfile[\s\S]*runtimePolicy: profile\.runtime_policy/,
+    expect(projector).toMatch(
+      /export function toContainerAgentProfile[\s\S]*runtimePolicy:\s*capabilities\?\.resolvedPolicy \?\? profile\.runtime_policy/,
     );
     expect(scheduler).toMatch(
-      /function toRunnerAgentProfile[\s\S]*runtimePolicy: profile\.runtime_policy/,
+      /function toRunnerAgentProfile[\s\S]*runtimePolicy:\s*capabilities\?\.resolvedPolicy \?\? profile\.runtime_policy/,
     );
   });
 

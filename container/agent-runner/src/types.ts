@@ -253,6 +253,15 @@ export interface ContainerInput {
     includeClaudePreset: boolean;
     /** Opaque host-normalized policy; retained only for runtime provenance. */
     runtimePolicy?: unknown;
+    /** Present only when the run identity is an organization member. */
+    runAs?: 'service' | 'member';
+    /** Organization-blocked SDK tool names; omitted when nothing is blocked. */
+    disallowedTools?: string[];
+    /**
+     * Managed MCP servers the organization allows; absent when MCP is not
+     * managed. The host intersects managed layers with this list.
+     */
+    orgManagedMcpServers?: { system: string[]; user: string[] };
   };
   /**
    * True only for an interactive turn in the built-in CommerceAgent Home

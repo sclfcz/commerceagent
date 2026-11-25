@@ -100,6 +100,11 @@ import {
 } from './host-execution-policy.js';
 import { resolveEffectiveAgentProfile } from './agent-profile-runtime.js';
 import {
+  OrgCapabilityActorError,
+  resolveOrgEffectiveAgentProfile,
+  type OrgEffectiveCapabilities,
+} from './org-effective-capabilities.js';
+import {
   buildAgentProfilePrompt,
   hasAgentProfilePrompts,
 } from './agent-profile-prompts.js';
@@ -199,8 +204,13 @@ function pauseUnsafeScriptTask(
   notifyTaskSchedulerChanged();
 }
 
-function toRunnerAgentProfile(profile: AgentProfile | undefined) {
-  profile = resolveEffectiveAgentProfile(profile);
+function toRunnerAgentProfile(
+  profile: AgentProfile | undefined,
+  capabilities?: OrgEffectiveCapabilities | null,
+) {
+  // With capabilities both layers already ran; re-resolving the platform layer
+  // would overwrite the organization identity hash.
+  if (!capabilities) profile = resolveEffectiveAgentProfile(profile);
   if (!profile) return undefined;
   return {
     id: profile.id,
@@ -211,7 +221,13 @@ function toRunnerAgentProfile(profile: AgentProfile | undefined) {
     identityPrompt: buildAgentProfilePrompt(profile),
     includeClaudePreset: profile.prompt_mode === 'append',
     modelConfigId: profile.model_config_id,
-    runtimePolicy: profile.runtime_policy,
+    runtimePolicy: capabilities?.resolvedPolicy ?? profile.runtime_policy,
+    ...(capabilities && capabilities.disallowedTools.length > 0
+      ? { disallowedTools: capabilities.disallowedTools }
+      : {}),
+    ...(capabilities?.managedMcpServers
+      ? { orgManagedMcpServers: capabilities.managedMcpServers }
+      : {}),
   };
 }
 
@@ -1221,9 +1237,24 @@ async function runTaskInner(
   const taskSessionAgentId = options?.taskRunId
     ? createTaskSessionAgentId(options.taskRunId)
     : `task-${task.id.replace(/[^a-zA-Z0-9_-]+/g, '-')}`;
-  const agentProfile = resolveEffectiveAgentProfile(
-    getAgentProfileForWorkspace(workspace.folder, workspaceOwnerId),
-  );
+  // Scheduled runs are service-only: they have no interactive actor, so a
+  // member-type AgentProfile refuses the run instead of falling back.
+  const orgAgentProfile = (() => {
+    try {
+      return resolveOrgEffectiveAgentProfile(
+        getAgentProfileForWorkspace(workspace.folder, workspaceOwnerId),
+        {},
+      );
+    } catch (err) {
+      if (err instanceof OrgCapabilityActorError) {
+        throw new Error(
+          '定时任务不能使用 member 型智能体：没有可解析的组织成员身份',
+        );
+      }
+      throw err;
+    }
+  })();
+  const agentProfile = orgAgentProfile?.profile;
   // AgentProfile changes keep the task's Claude session; the runner is
   // spawned per run, so it always starts with the current configuration.
   const sessionId = getSession(workspace.folder, taskSessionAgentId);
@@ -1281,7 +1312,10 @@ async function runTaskInner(
         // stable scheduled-task ID so notify_channels and chat_jid resolve.
         messageTaskId: task.id,
         sessionAgentId: taskSessionAgentId,
-        agentProfile: toRunnerAgentProfile(agentProfile),
+        agentProfile: toRunnerAgentProfile(
+          agentProfile,
+          orgAgentProfile?.capabilities,
+        ),
       },
       (proc, identifier, selectedProviderId) =>
         deps.onProcess(

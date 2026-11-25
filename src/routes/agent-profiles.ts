@@ -19,6 +19,14 @@ import {
 } from '../agent-profile-generator.js';
 import { logger } from '../logger.js';
 import { can, getResourceOrgId, isPersonalOrgId } from '../org-acl.js';
+import {
+  normalizeCapabilityGrantList,
+  parseOrgCapabilityRef,
+} from '../org-capability-refs.js';
+import {
+  OrgCapabilityActorError,
+  resolveOrgEffectiveAgentProfile,
+} from '../org-effective-capabilities.js';
 import { DATA_DIR } from '../config.js';
 import { buildAgentCapabilityPreview } from '../agent-capability-preview.js';
 import {
@@ -127,6 +135,44 @@ function manageableProfile(user: AuthUser, id: string) {
     can(user, { type: 'profile', id }, 'agent.edit')
     ? profile
     : undefined;
+}
+
+/**
+ * Validate `service_grants` against the profile's organization.
+ *
+ * Non-wildcard grants must name an active organization capability; team
+ * organizations can never grant host skills; a member run identity carries no
+ * service grants at all.
+ */
+function validateServiceGrants(input: {
+  orgId: string;
+  runAs: 'service' | 'member';
+  grants: readonly string[];
+}): { grants: string[] } | { error: string } {
+  if (input.runAs === 'member' && input.grants.length > 0) {
+    return { error: 'member 型智能体不能设置 service_grants' };
+  }
+  const parsed = input.grants.map((grant) => parseOrgCapabilityRef(grant));
+  if (parsed.some((entry) => !entry)) {
+    return { error: 'Invalid capability reference' };
+  }
+  if (
+    !isPersonalOrgId(input.orgId) &&
+    parsed.some((entry) => entry!.managedKind === 'host_skill')
+  ) {
+    return { error: '团队组织不能授予宿主机技能' };
+  }
+  const activeRefs = new Set(
+    getOrgStore()
+      .listActiveOrgCapabilities(input.orgId)
+      .map((capability) => capability.ref),
+  );
+  for (const entry of parsed) {
+    if (!entry!.wildcard && !activeRefs.has(entry!.ref)) {
+      return { error: 'service_grants 必须指向组织已登记且启用的能力' };
+    }
+  }
+  return { grants: normalizeCapabilityGrantList(input.grants) };
 }
 
 agentProfileRoutes.get('/', authMiddleware, (c) => {
@@ -303,6 +349,21 @@ agentProfileRoutes.post('/', authMiddleware, async (c) => {
   if (modelSelection?.kind === 'refused') {
     return c.json(modelSelection.refusal, 400);
   }
+  const runAs = parsed.data.run_as ?? 'service';
+  if (
+    !isPersonalOrgId(orgId) &&
+    parsed.data.service_grants?.some(
+      (grant) => parseOrgCapabilityRef(grant)?.managedKind === 'host_skill',
+    )
+  ) {
+    return c.json({ error: '团队组织不能授予宿主机技能' }, 400);
+  }
+  const grantCheck = validateServiceGrants({
+    orgId,
+    runAs,
+    grants: parsed.data.service_grants ?? [],
+  });
+  if ('error' in grantCheck) return c.json({ error: grantCheck.error }, 400);
   const runtimePolicy = normalizeAgentProfileRuntimePolicy(
     parsed.data.runtime_policy,
   );
@@ -354,6 +415,13 @@ agentProfileRoutes.post('/', authMiddleware, async (c) => {
         avatarColor: parsed.data.avatar_color,
         modelConfigId: parsed.data.model_config_id,
         runtimePolicy,
+        runAs,
+        serviceGrants:
+          parsed.data.service_grants === undefined
+            ? runAs === 'member'
+              ? []
+              : undefined
+            : grantCheck.grants,
       });
       return c.json({ profile, ...selectionWarning(modelSelection) }, 201);
     },
@@ -429,10 +497,22 @@ agentProfileRoutes.post(
       );
     }
 
-    const previewProfile = resolveEffectiveAgentProfile({
+    const platformPreview = resolveEffectiveAgentProfile({
       ...existing,
       runtime_policy: previewRuntimePolicy,
     })!;
+    let orgPreview:
+      | ReturnType<typeof resolveOrgEffectiveAgentProfile>
+      | undefined;
+    try {
+      orgPreview = resolveOrgEffectiveAgentProfile(platformPreview, {
+        actorUserId: user.id,
+      });
+    } catch (err) {
+      if (!(err instanceof OrgCapabilityActorError)) throw err;
+      orgPreview = undefined;
+    }
+    const previewProfile = orgPreview?.profile ?? platformPreview;
     const workspaceJid =
       typeof body.workspace_jid === 'string' && body.workspace_jid.trim()
         ? body.workspace_jid.trim()
@@ -464,6 +544,7 @@ agentProfileRoutes.post(
       profile: previewProfile,
       workspace,
       ownerRole: user.role,
+      orgGate: orgPreview?.capabilities ?? null,
     });
     const runtimeSessionId = body.runtime_session_id;
     if (runtimeSessionId !== undefined) {
@@ -648,7 +729,9 @@ agentProfileRoutes.patch('/:id', authMiddleware, async (c) => {
     parsed.data.avatar_emoji === undefined &&
     parsed.data.avatar_color === undefined &&
     parsed.data.model_config_id === undefined &&
-    parsed.data.runtime_policy === undefined
+    parsed.data.runtime_policy === undefined &&
+    parsed.data.run_as === undefined &&
+    parsed.data.service_grants === undefined
   ) {
     return c.json({ error: 'No changes provided' }, 400);
   }
@@ -661,6 +744,32 @@ agentProfileRoutes.patch('/:id', authMiddleware, async (c) => {
         // from being published between snapshot and post-commit cleanup.
         const existing = manageableProfile(user, id);
         if (!existing) return c.json({ error: '智能体配置不存在' }, 404);
+        const profileOrgId = getResourceOrgId({
+          type: 'profile',
+          id: existing.id,
+        });
+        if (!profileOrgId) return c.json({ error: '智能体配置不存在' }, 404);
+        const nextRunAs = parsed.data.run_as ?? existing.run_as;
+        let nextServiceGrants = parsed.data.service_grants;
+        if (nextRunAs === 'member') {
+          if (nextServiceGrants && nextServiceGrants.length > 0) {
+            return c.json(
+              { error: 'member 型智能体不能设置 service_grants' },
+              400,
+            );
+          }
+          nextServiceGrants = [];
+        }
+        if (nextServiceGrants !== undefined) {
+          const grantCheck = validateServiceGrants({
+            orgId: profileOrgId,
+            runAs: nextRunAs,
+            grants: nextServiceGrants,
+          });
+          if ('error' in grantCheck)
+            return c.json({ error: grantCheck.error }, 400);
+          nextServiceGrants = grantCheck.grants;
+        }
         const modelSelection = parsed.data.model_config_id
           ? resolveModelConfigSelection(parsed.data.model_config_id)
           : undefined;
@@ -741,7 +850,12 @@ agentProfileRoutes.patch('/:id', authMiddleware, async (c) => {
                 normalizeAgentProfileRuntimePolicy(existing.runtime_policy),
               )) ||
           (parsed.data.model_config_id !== undefined &&
-            parsed.data.model_config_id !== existing.model_config_id);
+            parsed.data.model_config_id !== existing.model_config_id) ||
+          (parsed.data.run_as !== undefined &&
+            parsed.data.run_as !== existing.run_as) ||
+          (parsed.data.service_grants !== undefined &&
+            JSON.stringify(nextServiceGrants) !==
+              JSON.stringify(existing.service_grants));
 
         let invalidatedRuntimeJids = 0;
         const fourPartPromptPayload = usesFourPartPromptPayload(parsed.data);
@@ -772,6 +886,8 @@ agentProfileRoutes.patch('/:id', authMiddleware, async (c) => {
             avatarColor: parsed.data.avatar_color,
             modelConfigId: parsed.data.model_config_id,
             runtimePolicy: parsed.data.runtime_policy,
+            runAs: parsed.data.run_as,
+            serviceGrants: nextServiceGrants,
           });
         };
         let profile;

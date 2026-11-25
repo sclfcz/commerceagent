@@ -198,7 +198,8 @@ afterAll(() => {
 test('v72 backfills real v71 tables without changing legacy ownership, balance or identity', () => {
   const expectedProfiles = seedV71();
   db.initDatabase();
-  expect(db.getRouterState('schema_version')).toBe('72');
+  // The v72 backfill still runs; the chain now continues to the current head.
+  expect(db.getRouterState('schema_version')).toBe('73');
   const probe = new Database(dbPath, { readonly: true });
   try {
     for (const userId of ['a', 'b', 'c']) {
@@ -309,7 +310,7 @@ test('v72 backfills real v71 tables without changing legacy ownership, balance o
         version: 4,
         updated_at: time,
       });
-      expect(db.getAgentProfile(id)).not.toHaveProperty('service_grants');
+      expect(db.getAgentProfile(id)?.service_grants).toEqual(grants);
     }
     expect(probe.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
     expect(logger.warn).toHaveBeenCalledWith(

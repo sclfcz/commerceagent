@@ -9,7 +9,11 @@ const store = path.join(tmp, 'db');
 const groups = path.join(tmp, 'groups');
 fs.mkdirSync(groups, { recursive: true });
 
-vi.mock('../src/config.js', () => ({ STORE_DIR: store, GROUPS_DIR: groups }));
+vi.mock('../src/config.js', () => ({
+  STORE_DIR: store,
+  GROUPS_DIR: groups,
+  DATA_DIR: path.join(tmp, 'data'),
+}));
 vi.mock('../src/logger.js', () => ({
   logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
@@ -61,6 +65,16 @@ beforeAll(() => {
     created_at: now,
     updated_at: now,
   } as Parameters<typeof db.createInitialAdminUser>[0]);
+  db.createUser({
+    id: 'outsider',
+    username: 'outsider',
+    password_hash: 'hash',
+    display_name: 'Outsider',
+    role: 'member',
+    status: 'active',
+    created_at: now,
+    updated_at: now,
+  } as Parameters<typeof db.createUser>[0]);
   db.createUser({
     id: 'worker',
     username: 'worker',
@@ -214,4 +228,148 @@ test('only the current owner can transfer ownership', async () => {
     (role: { key: string }) => role.key === 'admin',
   );
   expect(byUser.owner).toBe(adminRole.id);
+});
+
+test('registers organization capabilities with one canonical ref format', async () => {
+  const dataDir = path.join(tmp, 'data');
+  for (const owner of ['owner', 'worker']) {
+    fs.mkdirSync(path.join(dataDir, 'skills', owner, 'writer'), {
+      recursive: true,
+    });
+  }
+
+  const created = await call('POST', `/${teamOrgId}/capabilities`, {
+    kind: 'skill',
+    ref: 'skill:writer',
+    risk: 'read',
+  });
+  expect(created.status).toBe(201);
+  expect((await created.json()).capability.ref).toBe('skill:writer');
+
+  const duplicate = await call('POST', `/${teamOrgId}/capabilities`, {
+    kind: 'skill',
+    ref: 'skill:writer',
+    risk: 'read',
+  });
+  expect(duplicate.status).toBe(409);
+
+  const secondFormat = await call('POST', `/${teamOrgId}/capabilities`, {
+    kind: 'skill',
+    ref: 'system:writer',
+    risk: 'read',
+  });
+  expect(secondFormat.status).toBe(400);
+
+  const wildcard = await call('POST', `/${teamOrgId}/capabilities`, {
+    kind: 'skill',
+    ref: 'skill:*',
+    risk: 'read',
+  });
+  expect(wildcard.status).toBe(400);
+
+  const unknown = await call('POST', `/${teamOrgId}/capabilities`, {
+    kind: 'skill',
+    ref: 'skill:missing',
+    risk: 'read',
+  });
+  expect(unknown.status).toBe(400);
+});
+
+test('team organizations cannot register host skills', async () => {
+  const response = await call('POST', `/${teamOrgId}/capabilities`, {
+    kind: 'skill',
+    ref: 'host_skill:deploy',
+    risk: 'write',
+  });
+  expect(response.status).toBe(400);
+});
+
+test('role capability grants must be registered and covered by the grantor', async () => {
+  const roles = await (await call('GET', `/${teamOrgId}/roles`)).json();
+  const operator = roles.roles.find(
+    (role: { key: string }) => role.key === 'operator',
+  );
+
+  const granted = await call(
+    'PUT',
+    `/${teamOrgId}/roles/${operator.id}/capability-grants`,
+    { grants: ['skill:writer'] },
+  );
+  expect(granted.status).toBe(200);
+  expect((await granted.json()).role.capability_grants).toEqual([
+    'skill:writer',
+  ]);
+
+  const unknown = await call(
+    'PUT',
+    `/${teamOrgId}/roles/${operator.id}/capability-grants`,
+    { grants: ['skill:missing'] },
+  );
+  expect(unknown.status).toBe(400);
+
+  const host = await call(
+    'PUT',
+    `/${teamOrgId}/roles/${operator.id}/capability-grants`,
+    { grants: ['host_skill:*'] },
+  );
+  expect(host.status).toBe(400);
+
+  const malformed = await call(
+    'PUT',
+    `/${teamOrgId}/roles/${operator.id}/capability-grants`,
+    { grants: ['system:writer'] },
+  );
+  expect(malformed.status).toBe(400);
+});
+
+test('disabling a capability keeps it registered but out of the ceiling', async () => {
+  const list = await (await call('GET', `/${teamOrgId}/capabilities`)).json();
+  const capability = list.capabilities.find(
+    (entry: { ref: string }) => entry.ref === 'skill:writer',
+  );
+  const patched = await call(
+    'PATCH',
+    `/${teamOrgId}/capabilities/${capability.id}`,
+    { status: 'disabled' },
+  );
+  expect(patched.status).toBe(200);
+  expect((await patched.json()).capability.status).toBe('disabled');
+  await call('PATCH', `/${teamOrgId}/capabilities/${capability.id}`, {
+    status: 'active',
+  });
+});
+
+test('binds and removes an organization IM identity', async () => {
+  const account = db.createChannelAccount({
+    org_id: teamOrgId,
+    owner_user_id: 'worker',
+    provider: 'telegram',
+    name: 'Team bot',
+    secret_ref: 'secret:telegram:team',
+  });
+
+  as('outsider');
+  const denied = await call(
+    'POST',
+    `/${teamOrgId}/members/worker/im-identities`,
+    { channel_account_id: account.id, native_sender_id: 'tg-1' },
+  );
+  expect(denied.status).toBe(404);
+  as('owner');
+
+  const bound = await call(
+    'POST',
+    `/${teamOrgId}/members/worker/im-identities`,
+    { channel_account_id: account.id, native_sender_id: 'tg-1' },
+  );
+  expect(bound.status).toBe(201);
+
+  const mine = await call('GET', `/${teamOrgId}/members/worker/im-identities`);
+  expect((await mine.json()).identities).toHaveLength(1);
+
+  const removed = await call(
+    'DELETE',
+    `/${teamOrgId}/members/worker/im-identities/${account.id}/tg-1`,
+  );
+  expect(removed.status).toBe(200);
 });

@@ -382,6 +382,12 @@ function validatePromptModeCompatibility(
   }
 }
 
+const AgentProfileRunAsSchema = z.enum(['service', 'member']);
+const AgentProfileServiceGrantSchema = z.string().trim().min(1).max(256);
+const AgentProfileServiceGrantsSchema = z
+  .array(AgentProfileServiceGrantSchema)
+  .max(200);
+
 export const AgentProfileCreateSchema = z
   .object({
     name: z.string().trim().min(1).max(80),
@@ -402,6 +408,8 @@ export const AgentProfileCreateSchema = z
       .optional(),
     model_config_id: z.string().trim().min(1).max(128).nullable().optional(),
     runtime_policy: AgentProfileRuntimePolicySchema.optional(),
+    run_as: AgentProfileRunAsSchema.optional(),
+    service_grants: AgentProfileServiceGrantsSchema.optional(),
   })
   .superRefine(validatePromptModeCompatibility);
 
@@ -424,6 +432,8 @@ export const AgentProfilePatchSchema = z
       .optional(),
     model_config_id: z.string().trim().min(1).max(128).nullable().optional(),
     runtime_policy: AgentProfileRuntimePolicySchema.optional(),
+    run_as: AgentProfileRunAsSchema.optional(),
+    service_grants: AgentProfileServiceGrantsSchema.optional(),
   })
   .superRefine(validatePromptModeCompatibility);
 

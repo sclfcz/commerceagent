@@ -221,18 +221,18 @@ describe('v72 organization upgrade safety', () => {
     fs.writeFileSync(invalidDir, 'blocks mkdir');
     process.env.COMMERCEAGENT_MIGRATION_BACKUP_DIR = invalidDir;
     expect(() => db.initDatabase()).toThrow(
-      /migration v71→v72: pre-migration backup failed/,
+      /migration v71→v73: pre-migration backup failed/,
     );
     expectOriginalV71(dbPath);
 
     process.env.COMMERCEAGENT_MIGRATION_BACKUP_DIR = migrationBackups;
     db.initDatabase();
-    expect(db.getRouterState('schema_version')).toBe('72');
+    expect(db.getRouterState('schema_version')).toBe('73');
     expect(db.getUserBalance('legacy').balance_usd).toBe(31.25);
     db.closeDatabase();
     const backups = fs.readdirSync(migrationBackups);
     expect(backups).toHaveLength(1);
-    expect(backups[0]).toMatch(/^messages-v71-to-v72-/);
+    expect(backups[0]).toMatch(/^messages-v71-to-v73-/);
     expectOriginalV71(path.join(migrationBackups, backups[0]));
 
     db.initDatabase();
@@ -243,7 +243,7 @@ describe('v72 organization upgrade safety', () => {
     seedV71Balance();
     const probe = new Database(dbPath);
     probe.exec(`CREATE TRIGGER fail_v72_version BEFORE INSERT ON router_state
-      WHEN NEW.key = 'schema_version' AND NEW.value = '72'
+      WHEN NEW.key = 'schema_version' AND NEW.value = '73'
       BEGIN SELECT RAISE(ABORT, 'injected upgrade failure'); END`);
     probe.close();
     process.env.COMMERCEAGENT_MIGRATION_BACKUP_DIR = migrationBackups;
@@ -251,14 +251,14 @@ describe('v72 organization upgrade safety', () => {
     expectOriginalV71(dbPath);
   });
 
-  test('rejects a v73 database before creating tables or writing a backup', () => {
+  test('rejects a v74 database before creating tables or writing a backup', () => {
     const future = new Database(dbPath);
     future.exec(`CREATE TABLE router_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-      INSERT INTO router_state (key, value) VALUES ('schema_version', '73');`);
+      INSERT INTO router_state (key, value) VALUES ('schema_version', '74');`);
     future.close();
     process.env.COMMERCEAGENT_MIGRATION_BACKUP_DIR = migrationBackups;
     expect(() => db.initDatabase()).toThrow(
-      /schema v73 is newer than supported v72; refusing downgrade/,
+      /schema v74 is newer than supported v73; refusing downgrade/,
     );
     expect(fs.existsSync(migrationBackups)).toBe(false);
     const probe = new Database(dbPath, { readonly: true });
@@ -271,7 +271,7 @@ describe('v72 organization upgrade safety', () => {
             "SELECT value FROM router_state WHERE key = 'schema_version'",
           )
           .get(),
-      ).toEqual({ value: '73' });
+      ).toEqual({ value: '74' });
     } finally {
       probe.close();
     }
@@ -288,6 +288,6 @@ describe('schema version head', () => {
     // actually landed. Update the literal in the same commit as the migration.
     // v72 seeds personal organizations and backfills shadow resource ownership.
     // See tests/org-schema-v72-migration.test.ts.
-    expect(db.CURRENT_SCHEMA_VERSION).toBe(72);
+    expect(db.CURRENT_SCHEMA_VERSION).toBe(73);
   });
 });

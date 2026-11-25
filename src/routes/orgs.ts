@@ -3,10 +3,14 @@ import { z } from 'zod';
 
 import { getOrgStore } from '../db.js';
 import { authMiddleware } from '../middleware/auth.js';
+import { parseOrgCapabilityRef } from '../org-capability-refs.js';
+import { loadOrgCapabilityCatalogue } from '../org-effective-capabilities.js';
 import {
   isPersonalOrganization,
   ORG_PERMISSIONS,
   type Organization,
+  type OrgCapability,
+  type OrgMemberImIdentity,
   type OrgRole,
 } from '../org-store.js';
 import type { Variables } from '../web-context.js';
@@ -47,6 +51,25 @@ const updateRoleSchema = z
   .refine(
     ({ name, permissions }) => name !== undefined || permissions !== undefined,
   );
+const capabilityKindSchema = z.enum(['mcp_server', 'mcp_tool', 'skill']);
+const createCapabilitySchema = z.strictObject({
+  kind: capabilityKindSchema,
+  ref: z.string().trim().min(1).max(256),
+  risk: z.enum(['read', 'write', 'money']),
+});
+const updateCapabilitySchema = z
+  .strictObject({
+    risk: z.enum(['read', 'write', 'money']).optional(),
+    status: z.enum(['active', 'disabled']).optional(),
+  })
+  .refine(({ risk, status }) => risk !== undefined || status !== undefined);
+const capabilityGrantsSchema = z.strictObject({
+  grants: z.array(z.string().trim().min(1).max(256)).max(200),
+});
+const imIdentitySchema = z.strictObject({
+  channel_account_id: z.string().min(1).max(128),
+  native_sender_id: z.string().trim().min(1).max(256),
+});
 
 function publicOrg(org: Organization) {
   return { ...org, is_personal: isPersonalOrganization(org.id) };
@@ -58,10 +81,28 @@ function publicRole({
   key,
   name,
   permissions,
+  capability_grants,
   version,
   is_builtin,
 }: OrgRole) {
-  return { id, org_id, key, name, permissions, version, is_builtin };
+  return {
+    id,
+    org_id,
+    key,
+    name,
+    permissions,
+    capability_grants,
+    version,
+    is_builtin,
+  };
+}
+
+function publicCapability(capability: OrgCapability) {
+  return capability;
+}
+
+function publicImIdentity(identity: OrgMemberImIdentity) {
+  return identity;
 }
 
 function notFound(c: Context) {
@@ -249,6 +290,182 @@ orgRoutes.patch('/:orgId/roles/:roleId', async (c) => {
     return c.json({ error: 'Built-in roles cannot be changed' }, 409);
   return c.json({ role: publicRole(role) });
 });
+
+function catalogueHasRef(ownerUserId: string, ref: string): boolean {
+  const parsed = parseOrgCapabilityRef(ref);
+  if (!parsed || parsed.wildcard) return false;
+  const catalogue = loadOrgCapabilityCatalogue(ownerUserId);
+  if (parsed.kind === 'skill') {
+    return catalogue.skills.includes(parsed.id ?? '');
+  }
+  if (parsed.kind === 'host_skill') {
+    return catalogue.hostSkills.includes(parsed.id ?? '');
+  }
+  return catalogue.mcp.some(
+    (entry) => entry.scope === parsed.scope && entry.id === parsed.id,
+  );
+}
+
+orgRoutes.get('/:orgId/capabilities', (c) => {
+  const orgId = c.req.param('orgId');
+  const store = getOrgStore();
+  if (!store.getAuthorizedRole(orgId, c.get('user').id, 'org.manage'))
+    return notFound(c);
+  return c.json({
+    capabilities: store.listOrgCapabilities(orgId).map(publicCapability),
+  });
+});
+
+orgRoutes.post('/:orgId/capabilities', async (c) => {
+  const orgId = c.req.param('orgId');
+  const actorId = c.get('user').id;
+  const store = getOrgStore();
+  if (!store.getAuthorizedRole(orgId, actorId, 'org.manage'))
+    return notFound(c);
+
+  const input = createCapabilitySchema.safeParse(
+    await c.req.json().catch(() => null),
+  );
+  if (!input.success) return invalidRequest(c);
+  const parsed = parseOrgCapabilityRef(input.data.ref);
+  if (!parsed || parsed.wildcard) return invalidRequest(c);
+  if (parsed.managedKind === 'host_skill' && !isPersonalOrganization(orgId)) {
+    return c.json(
+      { error: 'Host skills are not available to team organizations' },
+      400,
+    );
+  }
+  const org = store.getOrganization(orgId);
+  if (!org || !catalogueHasRef(org.owner_user_id, parsed.ref)) {
+    return c.json({ error: 'Unknown capability' }, 400);
+  }
+
+  const result = store.createOrgCapabilityAsActor(orgId, actorId, {
+    kind: input.data.kind,
+    ref: parsed.ref,
+    risk: input.data.risk,
+  });
+  if (!result) return notFound(c);
+  if (result === 'capability_exists')
+    return c.json({ error: 'Capability already registered' }, 409);
+  if (result === 'invalid_ref') return invalidRequest(c);
+  return c.json({ capability: publicCapability(result) }, 201);
+});
+
+orgRoutes.patch('/:orgId/capabilities/:capabilityId', async (c) => {
+  const { orgId, capabilityId } = c.req.param();
+  const input = updateCapabilitySchema.safeParse(
+    await c.req.json().catch(() => null),
+  );
+  if (!input.success) return invalidRequest(c);
+  // TODO(P3): disabling a capability must invalidate warm Runners that already
+  // hold the previous capability snapshot.
+  const capability = getOrgStore().updateOrgCapabilityAsActor(
+    orgId,
+    c.get('user').id,
+    capabilityId,
+    input.data,
+  );
+  return capability
+    ? c.json({ capability: publicCapability(capability) })
+    : notFound(c);
+});
+
+orgRoutes.delete('/:orgId/capabilities/:capabilityId', (c) => {
+  const { orgId, capabilityId } = c.req.param();
+  // TODO(P3): deleting a capability must invalidate warm Runners as well.
+  if (
+    !getOrgStore().deleteOrgCapabilityAsActor(
+      orgId,
+      c.get('user').id,
+      capabilityId,
+    )
+  )
+    return notFound(c);
+  return c.json({ success: true });
+});
+
+orgRoutes.put('/:orgId/roles/:roleId/capability-grants', async (c) => {
+  const { orgId, roleId } = c.req.param();
+  const input = capabilityGrantsSchema.safeParse(
+    await c.req.json().catch(() => null),
+  );
+  if (!input.success) return invalidRequest(c);
+  const role = getOrgStore().setRoleCapabilityGrantsAsActor(
+    orgId,
+    c.get('user').id,
+    roleId,
+    input.data.grants,
+  );
+  if (!role) return notFound(c);
+  if (role === 'unknown_capability')
+    return c.json(
+      { error: 'Grants must name active capabilities of this organization' },
+      400,
+    );
+  if (role === 'beyond_grantor')
+    return c.json(
+      { error: 'Cannot grant a capability you do not hold yourself' },
+      403,
+    );
+  return c.json({ role: publicRole(role) });
+});
+
+orgRoutes.get('/:orgId/members/:userId/im-identities', (c) => {
+  const { orgId, userId } = c.req.param();
+  const actorId = c.get('user').id;
+  const store = getOrgStore();
+  if (
+    actorId !== userId &&
+    !store.getAuthorizedRole(orgId, actorId, 'org.members.manage')
+  )
+    return notFound(c);
+  return c.json({
+    identities: store
+      .listOrgMemberImIdentities(orgId, userId)
+      .map(publicImIdentity),
+  });
+});
+
+orgRoutes.post('/:orgId/members/:userId/im-identities', async (c) => {
+  const { orgId, userId } = c.req.param();
+  const input = imIdentitySchema.safeParse(
+    await c.req.json().catch(() => null),
+  );
+  if (!input.success) return invalidRequest(c);
+  const identity = getOrgStore().bindOrgMemberImIdentityAsActor(
+    orgId,
+    c.get('user').id,
+    userId,
+    input.data,
+  );
+  if (!identity) return notFound(c);
+  if (identity === 'identity_exists')
+    return c.json({ error: 'Identity already bound' }, 409);
+  if (identity === 'account_org_mismatch')
+    return c.json(
+      { error: 'Channel account belongs to another organization' },
+      400,
+    );
+  return c.json({ identity: publicImIdentity(identity) }, 201);
+});
+
+orgRoutes.delete(
+  '/:orgId/members/:userId/im-identities/:channelAccountId/:nativeSenderId',
+  (c) => {
+    const { orgId, channelAccountId, nativeSenderId } = c.req.param();
+    if (
+      !getOrgStore().removeOrgMemberImIdentityAsActor(
+        orgId,
+        c.get('user').id,
+        channelAccountId,
+        nativeSenderId,
+      )
+    )
+      return notFound(c);
+    return c.json({ success: true });
+  },
+);
 
 orgRoutes.delete('/:orgId/roles/:roleId', (c) => {
   const { orgId, roleId } = c.req.param();

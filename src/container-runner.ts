@@ -415,6 +415,15 @@ export interface ContainerInput {
     /** Null means inherit the system default model configuration. */
     modelConfigId?: string | null;
     runtimePolicy?: AgentProfileRuntimePolicy;
+    /** Present only when the run identity is an organization member. */
+    runAs?: 'service' | 'member';
+    /** Organization-blocked SDK tool names; omitted when nothing is blocked. */
+    disallowedTools?: string[];
+    /**
+     * Managed MCP servers the organization allows; absent when MCP is not
+     * managed. The host intersects managed layers with this list.
+     */
+    orgManagedMcpServers?: { system: string[]; user: string[] };
   };
   /**
    * True only for an interactive turn in the built-in CommerceAgent Home
@@ -810,13 +819,30 @@ function resolveRuntimeMcpServers(
   group: RegisteredGroup,
   agentProfile?: RunnerAgentProfile,
 ): Record<string, Record<string, unknown>> {
-  const managedLayers = group.created_by
+  const loadedLayers = group.created_by
     ? loadManagedMcpLayers(group.created_by, {
         allowAdminOnlySystemMcp: ownerCanUseAdminOnlySystemMcp(
           group.created_by,
         ),
       })
     : { system: {}, user: {}, restrictedSystemIds: [] };
+  // Organization ceiling: only servers the run identity may mount survive.
+  const orgAllowed = agentProfile?.orgManagedMcpServers;
+  const managedLayers = orgAllowed
+    ? {
+        ...loadedLayers,
+        system: Object.fromEntries(
+          Object.entries(loadedLayers.system).filter(([id]) =>
+            orgAllowed.system.includes(id),
+          ),
+        ),
+        user: Object.fromEntries(
+          Object.entries(loadedLayers.user).filter(([id]) =>
+            orgAllowed.user.includes(id),
+          ),
+        ),
+      }
+    : loadedLayers;
   const managed = resolveAgentProfileMcpPolicy(
     managedLayers,
     agentProfile,

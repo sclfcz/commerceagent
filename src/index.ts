@@ -378,6 +378,14 @@ import {
   canAccessGroup,
 } from './web-context.js';
 import { resolveEffectiveAgentProfile } from './agent-profile-runtime.js';
+import { toContainerAgentProfile } from './container-agent-profile.js';
+import {
+  OrgCapabilityActorError,
+  resolveOrgCapabilityActorUserId,
+  resolveOrgEffectiveAgentProfile,
+  type OrgEffectiveCapabilities,
+  type ResolvedOrgAgentProfile,
+} from './org-effective-capabilities.js';
 import {
   AgentBuilderTurnRegistry,
   agentBuilderTurnScope,
@@ -2243,22 +2251,33 @@ function resolveOwnerHomeFolder(group: RegisteredGroup): string {
   return group.folder;
 }
 
-function toContainerAgentProfile(
-  profile: AgentProfile | undefined,
-): ContainerInput['agentProfile'] | undefined {
-  profile = resolveEffectiveAgentProfile(profile);
-  if (!profile) return undefined;
-  return {
-    id: profile.id,
-    name: profile.name,
-    version: profile.version,
-    isDefault: profile.is_default,
-    identityHash: profile.identity_hash,
-    identityPrompt: buildAgentProfilePrompt(profile),
-    includeClaudePreset: profile.prompt_mode === 'append',
-    modelConfigId: profile.model_config_id,
-    runtimePolicy: profile.runtime_policy,
-  };
+/**
+ * Platform layer first, then the organization ceiling. A member identity with
+ * no resolvable actor refuses the turn; it never falls back to service.
+ */
+function resolveTurnOrgProfile(
+  rawProfile: AgentProfile | undefined,
+  options: { actorUserId?: string | null },
+):
+  | Pick<ResolvedOrgAgentProfile, 'profile' | 'capabilities'>
+  | { refused: true }
+  | undefined {
+  if (!rawProfile) return undefined;
+  try {
+    const resolved = resolveOrgEffectiveAgentProfile(rawProfile, options);
+    return resolved
+      ? { profile: resolved.profile, capabilities: resolved.capabilities }
+      : undefined;
+  } catch (err) {
+    if (err instanceof OrgCapabilityActorError) {
+      logger.warn(
+        { profileId: rawProfile.id },
+        'Member-type AgentProfile has no organization actor; refusing run',
+      );
+      return { refused: true };
+    }
+    throw err;
+  }
 }
 
 async function resolveCommerceAgentOwnerProfileForTurn(input: {
@@ -5850,12 +5869,21 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
     queue.setMessageRetrySnapshot(chatJid, retrySnapshot);
   }
 
-  const agentProfile = resolveEffectiveAgentProfile(
+  // The main workspace binding is service-only; a member profile here is a
+  // configuration error and refuses the turn.
+  const orgAgentProfile = resolveTurnOrgProfile(
     getAgentProfileForWorkspace(
       effectiveGroup.folder,
       effectiveGroup.created_by,
     ),
+    {},
   );
+  if (orgAgentProfile && 'refused' in orgAgentProfile) {
+    throw new Error(
+      '这个智能体需要组织成员身份，但当前工作区绑定无法解析出成员，已拒绝本轮运行。',
+    );
+  }
+  const agentProfile = orgAgentProfile?.profile;
   const interactionMode = resolveRuntimeInteractionMode(
     getWorkspaceInteractionMode(effectiveGroup.folder),
     { agentKind: 'main' },
@@ -9520,9 +9548,16 @@ async function runAgentTurn(
   const isHome = !!group.is_home;
   const owner = group.created_by ? getUserById(group.created_by) : undefined;
   const isAdminHome = isHome && owner?.role === 'admin';
-  const resolvedAgentProfile = resolveEffectiveAgentProfile(
+  const orgResolved = resolveTurnOrgProfile(
     agentProfile ?? getAgentProfileForWorkspace(group.folder, group.created_by),
+    {},
   );
+  if (orgResolved && 'refused' in orgResolved) {
+    throw new Error(
+      '这个智能体需要组织成员身份，但当前工作区绑定无法解析出成员，已拒绝本轮运行。',
+    );
+  }
+  const resolvedAgentProfile = orgResolved?.profile;
   const observabilityRunId = queue.getActiveQueryId(chatJid) ?? undefined;
   if (observabilityRunId || turnId) {
     startObservabilityRun(
@@ -9542,7 +9577,10 @@ async function runAgentTurn(
     { agentKind: 'main' },
   );
   const sessionId = sessions[group.folder];
-  const containerAgentProfile = toContainerAgentProfile(resolvedAgentProfile);
+  const containerAgentProfile = toContainerAgentProfile(
+    resolvedAgentProfile,
+    orgResolved?.capabilities,
+  );
   const rotateProviderAfterTurn = shouldRotatePoolProviderAfterTurn(
     group.folder,
     resolvedAgentProfile?.model_config_id,
@@ -10129,10 +10167,12 @@ function canSendCrossGroupMessage(
   isAdminHome: boolean,
   isHome: boolean,
   sourceFolder: string,
-  sourceGroupEntry: RegisteredGroup | undefined,
+  sourceJid: string,
   targetGroup: RegisteredGroup | undefined,
   targetJid?: string,
 ): boolean {
+  const sourceGroupEntry =
+    registeredGroups[sourceJid] ?? getRegisteredGroup(sourceJid);
   return canSendCrossGroupMessagePure(
     isAdminHome,
     isHome,
@@ -10141,30 +10181,13 @@ function canSendCrossGroupMessage(
     targetGroup,
     (jid) => registeredGroups[jid] ?? getRegisteredGroup(jid),
     Boolean(
-      sourceGroupEntry &&
+      sourceJid &&
       targetJid &&
       resourcesShareOrg(
-        { type: 'group', id: groupJidForEntry(sourceGroupEntry) },
+        { type: 'group', id: sourceJid },
         { type: 'group', id: targetJid },
       ),
     ),
-  );
-}
-
-function groupJidForEntry(entry: RegisteredGroup): string {
-  const byIdentity = Object.keys(registeredGroups).find(
-    (jid) => registeredGroups[jid] === entry,
-  );
-  if (byIdentity) return byIdentity;
-  return (
-    Object.keys(registeredGroups).find((jid) => {
-      const candidate = registeredGroups[jid];
-      return (
-        candidate.folder === entry.folder &&
-        candidate.created_by === entry.created_by &&
-        candidate.is_home === entry.is_home
-      );
-    }) ?? ''
   );
 }
 
@@ -10267,18 +10290,26 @@ function startIpcWatcher(): void {
 
   const fsp = fs.promises;
 
-  const processGroupIpc = async (sourceGroup: string) => {
-    if (shuttingDown) return;
-    // Determine if this IPC directory belongs to an admin home group
-    const sourceFolderEntries = Object.values(registeredGroups).filter(
-      (group) => group.folder === sourceGroup,
+  /**
+   * The IPC directory is keyed by folder; the owning channel JID is the home
+   * record when there is one. Resolved once at the watcher boundary so every
+   * downstream authorization check uses an explicit JID.
+   */
+  const preferredIpcSourceJid = (folder: string): string => {
+    const entries = Object.entries(registeredGroups).filter(
+      ([, group]) => group.folder === folder,
     );
-    // A home runtime can serve sibling channel JIDs that share its folder.
-    // Prefer the home record so folder-level IPC gets the identity of the
-    // process that actually owns it, independent of object insertion order.
+    return (
+      (entries.find(([, group]) => group.is_home) ?? entries[0])?.[0] ?? ''
+    );
+  };
+
+  const processGroupIpc = async (sourceGroup: string, sourceJid: string) => {
+    if (shuttingDown) return;
+    // Determine if this IPC directory belongs to an admin home group. The
+    // caller supplies the JID explicitly; the entry is looked up by it.
     const sourceGroupEntry =
-      sourceFolderEntries.find((group) => group.is_home) ??
-      sourceFolderEntries[0];
+      registeredGroups[sourceJid] ?? getRegisteredGroup(sourceJid);
     const sourceOwner = sourceGroupEntry?.created_by
       ? getUserById(sourceGroupEntry.created_by)
       : undefined;
@@ -10451,7 +10482,7 @@ function startIpcWatcher(): void {
                 isAdminHome,
                 isHome,
                 sourceGroup,
-                sourceGroupEntry,
+                sourceJid,
                 targetGroup,
                 data.chatJid,
               );
@@ -10949,7 +10980,7 @@ function startIpcWatcher(): void {
                   isAdminHome,
                   isHome,
                   sourceGroup,
-                  sourceGroupEntry,
+                  sourceJid,
                   targetGroup,
                   data.chatJid,
                 )
@@ -11412,6 +11443,7 @@ function startIpcWatcher(): void {
               isAdminHome,
               isHome,
               sourceGroupEntry,
+              sourceJid,
               tasksDir,
               ipcAgentId,
               ipcTaskId,
@@ -11536,7 +11568,10 @@ function startIpcWatcher(): void {
 
   // Initialize the event-driven IPC watcher manager
   ipcWatcherManager = new IpcWatcherManager();
-  ipcWatcherManager.bind(processGroupIpc, processIpcFilesFull);
+  ipcWatcherManager.bind(
+    (folder) => processGroupIpc(folder, preferredIpcSourceJid(folder)),
+    processIpcFilesFull,
+  );
 
   // Initial full scan
   processIpcFilesFull().catch((err) => {
@@ -11764,6 +11799,7 @@ async function processTaskIpc(
   isAdminHome: boolean, // Whether source is admin home container
   isHome: boolean, // Whether source is a home container
   sourceGroupEntry: RegisteredGroup | undefined, // Source group's registered entry
+  sourceJid: string, // Explicit source channel JID (no folder inference)
   tasksDir: string, // The exact ipcRoot/tasks dir the request was read from (for result write-back)
   ipcAgentId: string | null = null, // Non-null when IPC comes from a conversation agent
   ipcTaskId: string | null = null, // Non-null for an isolated scheduled-task run namespace
@@ -13912,7 +13948,7 @@ async function processTaskIpc(
             isAdminHome,
             isHome,
             sourceGroup,
-            sourceGroupEntry,
+            sourceJid,
             targetGroup,
             data.chatJid,
           )
@@ -14536,12 +14572,42 @@ async function processAgentConversationTurn(
   updateAgentStatus(agentId, 'running');
   broadcastAgentStatus(chatJid, agentId, 'running', agent.name, agent.prompt);
 
-  const agentProfile = resolveEffectiveAgentProfile(
+  // Organization member identities resolve from the native sender in IM direct
+  // messages, and from the session creator everywhere else.
+  const profileChannelContext = resolveBatchChannelContext(
+    missedMessages,
+    chatJid,
+    agentId,
+  );
+  const dmSenderIds =
+    profileChannelContext?.chat.type === 'p2p'
+      ? [
+          profileChannelContext.sender?.openId,
+          profileChannelContext.sender?.userId,
+          profileChannelContext.sender?.unionId,
+        ]
+      : [];
+  const orgAgentProfile = resolveTurnOrgProfile(
     getAgentProfileForWorkspace(
       effectiveGroup.folder,
       effectiveGroup.created_by,
+      agentId,
     ),
+    {
+      actorUserId: resolveOrgCapabilityActorUserId({
+        runtimeAgentId: dmSenderIds.length > 0 ? null : agentId,
+        channelAccountId: profileChannelContext?.channelAccountId,
+        senderImIds: dmSenderIds,
+      }),
+    },
   );
+  if (orgAgentProfile && 'refused' in orgAgentProfile) {
+    throw new Error(
+      '这个智能体需要组织成员身份，但当前会话无法解析出成员，已拒绝本轮运行。',
+    );
+  }
+  const agentProfile = orgAgentProfile?.profile;
+  const agentCapabilities = orgAgentProfile?.capabilities;
   const interactionMode = resolveRuntimeInteractionMode(
     getWorkspaceInteractionMode(effectiveGroup.folder),
     { agentKind: agent.kind },
@@ -16743,7 +16809,7 @@ async function processAgentConversationTurn(
       agentId,
       agentName: agent.name,
       images: imagesForAgent,
-      agentProfile: toContainerAgentProfile(agentProfile),
+      agentProfile: toContainerAgentProfile(agentProfile, agentCapabilities),
     };
 
     // Write tasks/groups snapshots

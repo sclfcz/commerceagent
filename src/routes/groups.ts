@@ -656,6 +656,12 @@ groupRoutes.post('/', authMiddleware, async (c) => {
   if (!agentProfile) {
     return c.json({ error: '智能体配置不存在' }, 404);
   }
+  if (agentProfile.run_as === 'member') {
+    return c.json(
+      { error: 'member 型智能体只能绑定到会话，不能绑定工作区' },
+      400,
+    );
+  }
   if (
     !personalWorkspace &&
     (executionMode !== 'container' ||
@@ -1519,6 +1525,12 @@ groupRoutes.patch('/:jid/agent-profile', authMiddleware, async (c) => {
       ? requestedProfile
       : undefined;
   if (!profile) return c.json({ error: '智能体配置不存在' }, 404);
+  if (profile.run_as === 'member') {
+    return c.json(
+      { error: 'member 型智能体只能绑定到会话，不能绑定工作区' },
+      400,
+    );
+  }
   if (existing.is_home) {
     const defaultProfile = getOrCreateDefaultAgentProfile(authUser.id);
     if (profile.id !== defaultProfile.id) {
