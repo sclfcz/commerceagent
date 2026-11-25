@@ -433,6 +433,17 @@ export function computeOrgEffectiveIdentityHash(
   if (capabilities.active) {
     suffix.granted = capabilities.grantedRefs;
     suffix.disallowed_tools = capabilities.disallowedTools;
+    // The effective mount set and blocked catalogue can change without touching
+    // `resolvedPolicy` (MCP inherit mode), so they belong in the fingerprint.
+    suffix.managed_mcp = capabilities.managedMcpServers
+      ? {
+          system: [...capabilities.managedMcpServers.system].sort(),
+          user: [...capabilities.managedMcpServers.user].sort(),
+        }
+      : null;
+    suffix.blocked = [
+      ...new Set(capabilities.blocked.map((e) => e.ref)),
+    ].sort();
   }
   if (Object.keys(suffix).length === 0) return withPlatform;
   return createHash('sha256')
@@ -499,20 +510,28 @@ export function resolveOrgEffectiveAgentProfile(
 }
 
 /**
- * Resolve the member identity of a run. Web runtime sessions use their
- * creator; IM direct messages use the sender's bound organization identity.
- * There is deliberately no fallback to the service identity.
+ * Resolve the member identity of a run.
+ *
+ * A member-type conversation has exactly one user: its creator. The actor is
+ * therefore always the creator, and the turn must prove that the message came
+ * from that same person. Web messages carry the sender's user id; IM messages
+ * resolve the sender through `org_member_im_identities`. A missing or different
+ * sender returns null (the caller refuses the turn) — there is deliberately no
+ * fallback to the service identity or to the creator.
  */
 export function resolveOrgCapabilityActorUserId(input: {
+  /** The runtime conversation whose creator owns the member identity. */
   runtimeAgentId?: string | null;
+  /** Channel account of an IM message; omitted for Web messages. */
   channelAccountId?: string | null;
   /** Native sender ids in preference order (openId, userId, unionId). */
   senderImIds?: readonly (string | null | undefined)[];
+  /** Authenticated Web sender's user id. */
+  webSenderUserId?: string | null;
 }): string | null {
-  if (input.runtimeAgentId) {
-    const creator = getAgent(input.runtimeAgentId)?.created_by;
-    if (creator) return creator;
-  }
+  if (!input.runtimeAgentId) return null;
+  const creator = getAgent(input.runtimeAgentId)?.created_by;
+  if (!creator) return null;
   if (input.channelAccountId) {
     for (const senderImId of input.senderImIds ?? []) {
       if (!senderImId) continue;
@@ -520,8 +539,58 @@ export function resolveOrgCapabilityActorUserId(input: {
         input.channelAccountId,
         senderImId,
       );
-      if (identity) return identity.user_id;
+      if (identity) return identity.user_id === creator ? creator : null;
     }
+    return null;
+  }
+  if (input.webSenderUserId) {
+    return input.webSenderUserId === creator ? creator : null;
   }
   return null;
+}
+
+/**
+ * Member-type conversation source rule.
+ *
+ * - Web turns are accepted only when every message came from the creator.
+ * - IM direct messages resolve the sender's bound organization identity and
+ *   must point at the creator.
+ * - IM groups and topics are refused outright: a member-type conversation has
+ *   exactly one user and no shared context may borrow its grants.
+ */
+export function resolveConversationMemberActorUserId(input: {
+  runtimeAgentId: string;
+  channelContext?: {
+    chat: { type?: string | null };
+    channelAccountId?: string | null;
+    sender?: {
+      openId?: string | null;
+      userId?: string | null;
+      unionId?: string | null;
+    } | null;
+  } | null;
+  messageSenders?: readonly (string | null | undefined)[];
+}): string | null {
+  const channelContext = input.channelContext;
+  if (!channelContext) {
+    const senders = new Set(
+      (input.messageSenders ?? []).filter(
+        (sender): sender is string => !!sender && sender !== '__system__',
+      ),
+    );
+    return resolveOrgCapabilityActorUserId({
+      runtimeAgentId: input.runtimeAgentId,
+      webSenderUserId: senders.size === 1 ? [...senders][0] : null,
+    });
+  }
+  if (channelContext.chat.type !== 'p2p') return null;
+  return resolveOrgCapabilityActorUserId({
+    runtimeAgentId: input.runtimeAgentId,
+    channelAccountId: channelContext.channelAccountId,
+    senderImIds: [
+      channelContext.sender?.openId,
+      channelContext.sender?.userId,
+      channelContext.sender?.unionId,
+    ],
+  });
 }

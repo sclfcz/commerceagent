@@ -92,6 +92,10 @@ const OWNER_ID = 'alice';
 const OUTSIDER_ID = 'charlie';
 const GROUP_JID = 'web:messages-acl-group';
 const GROUP_FOLDER = 'messages-acl-group';
+const MEMBER_GROUP_JID = 'web:messages-acl-member';
+const MEMBER_GROUP_FOLDER = 'messages-acl-member';
+const MEMBER_AGENT_ID = '11111111-1111-4111-8111-111111111111';
+let teamOrgId = '';
 
 // Record queue.stopGroup calls so the owner path can assert a real reset.
 const stopGroupCalls: Array<{ jid: string; opts?: { force?: boolean } }> = [];
@@ -124,9 +128,14 @@ const testDeps = {
       stopGroupCalls.push({ jid, opts });
     },
     getActiveQueryId: () => activeQueryId,
+    requiresFeishuCliContainerRestart: () => false,
+    hasActiveMainRunnerForMessage: () => false,
+    sendMessage: () => 'no_active',
+    closeStdin: () => {},
   },
   getSessions: () => ({}) as Record<string, string>,
   setLastAgentTimestamp: () => {},
+  formatMessages: () => 'formatted',
   getRegisteredGroups: () => registeredGroupsCache,
   advanceGlobalCursor: () => {},
   promoteFollowUp: (
@@ -166,6 +175,21 @@ function seedTestGroup(): void {
     created_by: OWNER_ID,
     is_home: false,
   } as any);
+}
+
+function seedMemberGroup(): void {
+  db.setRegisteredGroup(
+    MEMBER_GROUP_JID,
+    {
+      name: 'Messages ACL Member Group',
+      folder: MEMBER_GROUP_FOLDER,
+      added_at: new Date().toISOString(),
+      executionMode: 'container',
+      created_by: OWNER_ID,
+      is_home: false,
+    } as any,
+    teamOrgId,
+  );
 }
 
 function asUser(userId: string, role: 'admin' | 'member' = 'member'): void {
@@ -209,6 +233,7 @@ beforeAll(async () => {
   function seedOrgTestUsers(): void {
     for (const entry of [
       { id: 'alice', role: 'member', status: 'active' },
+      { id: 'bob', role: 'member', status: 'active' },
       { id: 'charlie', role: 'member', status: 'active' },
     ] as const) {
       try {
@@ -227,6 +252,36 @@ beforeAll(async () => {
       }
     }
   }
+
+  // alice and bob share a team organization; bob's support role may use the
+  // workspace, which is exactly the borrow this gate must stop.
+  const store = db.getOrgStore();
+  const team = store.createTeamOrganization('Messages ACL Team', 'alice')!;
+  teamOrgId = team.id;
+  const supportRole = store
+    .listOrgRoles(teamOrgId)
+    .find((role) => role.key === 'support')!;
+  store.addOrgMember(teamOrgId, 'bob', supportRole.id);
+
+  const memberProfile = db.createAgentProfile({
+    orgId: teamOrgId,
+    ownerUserId: 'alice',
+    name: 'Member Session',
+    runAs: 'member',
+    serviceGrants: [],
+  });
+  db.createAgent({
+    id: MEMBER_AGENT_ID,
+    group_folder: MEMBER_GROUP_FOLDER,
+    chat_jid: MEMBER_GROUP_JID,
+    name: 'Member conversation',
+    prompt: 'hi',
+    status: 'completed',
+    kind: 'conversation',
+    created_by: 'alice',
+    agent_profile_id: memberProfile.id,
+    created_at: '2026-01-01T00:00:00.000Z',
+  } as Parameters<typeof db.createAgent>[0]);
 });
 
 beforeEach(async () => {
@@ -237,6 +292,11 @@ beforeEach(async () => {
   activeQueryId = null;
   try {
     await db.deleteRegisteredGroup(GROUP_JID);
+  } catch {
+    /* ignore */
+  }
+  try {
+    await db.deleteRegisteredGroup(MEMBER_GROUP_JID);
   } catch {
     /* ignore */
   }
@@ -308,6 +368,40 @@ describe('POST /api/messages — /clear interception ACL', () => {
     });
     expect(status).toBe(200);
     expect(body.cleared).toBe(true);
+  });
+});
+
+describe('POST /api/messages — member-type conversations', () => {
+  const virtualJid = `${MEMBER_GROUP_JID}#agent:${MEMBER_AGENT_ID}`;
+
+  test('another member of the same organization gets the hidden 404', async () => {
+    seedMemberGroup();
+    asUser('bob');
+    const { status, body } = await postMessage({
+      chatJid: MEMBER_GROUP_JID,
+      agentId: MEMBER_AGENT_ID,
+      content: '用一下店长的权限',
+    });
+    expect(status).toBe(404);
+    expect(body.error).toMatch(/not found/i);
+    expect(
+      db.getMessagesSince(virtualJid, { timestamp: '', id: '' }),
+    ).toHaveLength(0);
+  });
+
+  test('the creator can drive the session', async () => {
+    seedMemberGroup();
+    asUser(OWNER_ID);
+    const { status, body } = await postMessage({
+      chatJid: MEMBER_GROUP_JID,
+      agentId: MEMBER_AGENT_ID,
+      content: '我自己的会话',
+    });
+    expect(status).toBe(200);
+    expect(body.success).toBe(true);
+    expect(
+      db.getMessagesSince(virtualJid, { timestamp: '', id: '' }),
+    ).toHaveLength(1);
   });
 });
 

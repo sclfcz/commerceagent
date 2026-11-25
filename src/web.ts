@@ -91,6 +91,7 @@ import {
   listQueuedFollowUps,
   setMessageFollowUp,
   getWorkspaceAgentProfileId,
+  getAgentProfileForWorkspace,
 } from './db.js';
 import { getGroupAllowedUserIds } from './group-broadcast-acl.js';
 import {
@@ -941,6 +942,23 @@ async function handleAgentConversationMessage(
     parentGroup && deps.resolveEffectiveGroup
       ? deps.resolveEffectiveGroup(parentGroup).effectiveGroup
       : parentGroup;
+  // A member-type AgentProfile belongs to the conversation creator alone. Any
+  // other sender is rejected with the same hidden 404 as a missing agent, so
+  // one member can never borrow another member's role grants.
+  if (runtimeParentGroup) {
+    const sessionProfile = getAgentProfileForWorkspace(
+      runtimeParentGroup.folder,
+      runtimeParentGroup.created_by,
+      agentId,
+    );
+    if (sessionProfile?.run_as === 'member' && userId !== agent.created_by) {
+      logger.warn(
+        { chatJid, agentId, userId, creator: agent.created_by },
+        'Agent conversation message rejected: member session belongs to another user',
+      );
+      return { ok: false, status: 404, error: 'Agent not found' };
+    }
+  }
   const requiredFeishuCliAccountId =
     runtimeParentGroup &&
     (runtimeParentGroup.executionMode || 'container') === 'container'
@@ -1871,7 +1889,7 @@ function setupWebSocket(server: any): WebSocketServer {
 
           // Route to agent conversation handler if agentId is present
           if (agentId && deps) {
-            await handleAgentConversationMessage(
+            const result = await handleAgentConversationMessage(
               chatJid,
               agentId,
               content.trim(),
@@ -1880,6 +1898,17 @@ function setupWebSocket(server: any): WebSocketServer {
               attachments,
               followUpBehavior,
             );
+            if (!result.ok) {
+              logger.warn(
+                {
+                  chatJid,
+                  agentId,
+                  status: result.status,
+                  error: result.error,
+                },
+                'WebSocket agent conversation message rejected',
+              );
+            }
             return;
           }
 

@@ -19,6 +19,7 @@ vi.mock('../src/logger.js', () => ({
 const db = await import('../src/db.js');
 const {
   OrgCapabilityActorError,
+  resolveConversationMemberActorUserId,
   resolveOrgCapabilityActorUserId,
   resolveOrgEffectiveAgentProfile,
 } = await import('../src/org-effective-capabilities.js');
@@ -26,6 +27,7 @@ const { assignWorkspaceAgentProfile } = db;
 
 const now = '2026-01-01T00:00:00.000Z';
 const orgId = 'personal:u1';
+let otherMemberAccount: { id: string };
 
 beforeAll(() => {
   fs.mkdirSync(path.join(dataDir, 'skills', 'u1', 'alpha'), {
@@ -44,6 +46,46 @@ beforeAll(() => {
       updated_at: now,
     } as Parameters<typeof db.createUser>[0]);
   }
+
+  // A second member of a shared team organization, bound to a different IM
+  // account, proves that a sender who is not the creator is refused.
+  const store = db.getOrgStore();
+  const team = store.createTeamOrganization('Source Team', 'u1')!;
+  const supportRole = store
+    .listOrgRoles(team.id)
+    .find((role) => role.key === 'support')!;
+  store.addOrgMember(team.id, 'u2', supportRole.id);
+  otherMemberAccount = db.createChannelAccount({
+    org_id: team.id,
+    owner_user_id: 'u1',
+    provider: 'telegram',
+    name: 'Team bot',
+    secret_ref: 'team-bot-secret-ref',
+  });
+  store.bindOrgMemberImIdentity(team.id, 'u2', {
+    channel_account_id: otherMemberAccount.id,
+    native_sender_id: 'tg-99',
+  });
+
+  const creatorProfile = db.createAgentProfile({
+    orgId,
+    ownerUserId: 'u1',
+    name: 'Creator Only',
+    runAs: 'member',
+    serviceGrants: [],
+  });
+  db.createAgent({
+    id: 'creator-session',
+    group_folder: 'folder-with-session',
+    chat_jid: 'web:creator-session',
+    name: 'Conversation',
+    prompt: 'hi',
+    status: 'completed',
+    kind: 'conversation',
+    created_by: 'u1',
+    agent_profile_id: creatorProfile.id,
+    created_at: now,
+  } as Parameters<typeof db.createAgent>[0]);
 });
 
 afterAll(() => {
@@ -185,7 +227,27 @@ test('a session-level selection wins over the workspace binding', () => {
   );
 });
 
-test('IM identities resolve the member actor', () => {
+test('the member actor is always the creator and must match the turn source', () => {
+  // Web: only the creator may drive the turn.
+  expect(
+    resolveOrgCapabilityActorUserId({
+      runtimeAgentId: 'creator-session',
+      webSenderUserId: 'u1',
+    }),
+  ).toBe('u1');
+  expect(
+    resolveOrgCapabilityActorUserId({
+      runtimeAgentId: 'creator-session',
+      webSenderUserId: 'u2',
+    }),
+  ).toBeNull();
+  // No source information is not a reason to fall back to the creator.
+  expect(
+    resolveOrgCapabilityActorUserId({ runtimeAgentId: 'creator-session' }),
+  ).toBeNull();
+});
+
+test('IM direct messages must resolve to the creator', () => {
   const store = db.getOrgStore();
   const account = db.createChannelAccount({
     org_id: orgId,
@@ -201,16 +263,58 @@ test('IM identities resolve the member actor', () => {
     }),
   ).toMatchObject({ user_id: 'u1' });
 
+  const p2p = {
+    chat: { type: 'p2p' },
+    channelAccountId: account.id,
+    sender: { openId: 'tg-42' },
+  };
   expect(
-    resolveOrgCapabilityActorUserId({
-      channelAccountId: account.id,
-      senderImIds: ['tg-42'],
+    resolveConversationMemberActorUserId({
+      runtimeAgentId: 'creator-session',
+      channelContext: p2p,
     }),
   ).toBe('u1');
   expect(
-    resolveOrgCapabilityActorUserId({
-      channelAccountId: account.id,
-      senderImIds: ['tg-unknown'],
+    resolveConversationMemberActorUserId({
+      runtimeAgentId: 'creator-session',
+      channelContext: { ...p2p, sender: { openId: 'tg-unknown' } },
+    }),
+  ).toBeNull();
+  // A different member bound to the same account cannot borrow the session.
+  expect(
+    resolveConversationMemberActorUserId({
+      runtimeAgentId: 'creator-session',
+      channelContext: {
+        ...p2p,
+        channelAccountId: otherMemberAccount.id,
+        sender: { openId: 'tg-99' },
+      },
+    }),
+  ).toBeNull();
+});
+
+test('IM groups and topics never run a member-type conversation', () => {
+  for (const type of ['group', 'topic']) {
+    expect(
+      resolveConversationMemberActorUserId({
+        runtimeAgentId: 'creator-session',
+        channelContext: { chat: { type }, channelAccountId: 'account-x' },
+      }),
+    ).toBeNull();
+  }
+});
+
+test('Web turns are accepted only when every message came from the creator', () => {
+  expect(
+    resolveConversationMemberActorUserId({
+      runtimeAgentId: 'creator-session',
+      messageSenders: ['u1', 'u1', '__system__'],
+    }),
+  ).toBe('u1');
+  expect(
+    resolveConversationMemberActorUserId({
+      runtimeAgentId: 'creator-session',
+      messageSenders: ['u1', 'u2'],
     }),
   ).toBeNull();
 });

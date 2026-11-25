@@ -218,11 +218,13 @@ read-only 投影按 host-issued turn ID 精确匹配当前或已接纳的 queued
 `run_as=member` 的 Profile 只能绑定到会话（`agents.agent_profile_id`），不能绑定
 工作区、IM 默认挂载或定时任务。运行 actor：
 
-- Web/Runtime Session：会话创建人 `agents.created_by`。
+- Web/Runtime Session：会话创建人 `agents.created_by`；发送者必须是创建人本人，
+  其他成员发送返回 404。
 - IM 私聊：`channel_account_id` + 原生 sender ID 对应的
-  `org_member_im_identities`。
+  `org_member_im_identities`，解析出的用户也必须是创建人。
+- IM 群聊与话题：不接受 `run_as=member` 会话，直接拒绝本轮。
 - 定时任务：固定服务身份；任务创建与修改时显式校验。
-- 无 actor：本轮拒绝，不回退 `service`。
+- 无 actor 或来源与创建人不一致：本轮拒绝，不回退 `service`。
 
 会话级 Profile 选择要求会话创建人或工作区 owner，Profile 与会话同组织，并要求
 会话是 `conversation` 类型且调用者持有 Profile 的 `agent.use`。

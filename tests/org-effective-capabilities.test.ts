@@ -280,6 +280,32 @@ describe('organization capability ceiling', () => {
     });
   });
 
+  test('the identity hash follows the effective MCP mount set', () => {
+    const subject = profile({
+      runtime_policy: policy({ mcp: { mode: 'inherit', ids: [] } }),
+    });
+    // Inherit mode keeps `resolvedPolicy.mcp` unchanged, so the mount set and
+    // blocked catalogue must enter the fingerprint on their own.
+    const before = compute({
+      profile: subject,
+      registeredRefs: ['mcp:user:crm', 'mcp:system:orders'],
+      grants: ['mcp:*'],
+    });
+    const afterDisable = compute({
+      profile: subject,
+      registeredRefs: ['mcp:user:crm'],
+      grants: ['mcp:*'],
+    });
+
+    expect(afterDisable.resolvedPolicy).toEqual(before.resolvedPolicy);
+    expect(afterDisable.managedMcpServers).not.toEqual(
+      before.managedMcpServers,
+    );
+    expect(computeOrgEffectiveIdentityHash(subject, afterDisable)).not.toBe(
+      computeOrgEffectiveIdentityHash(subject, before),
+    );
+  });
+
   test('custom MCP selections drop servers outside the ceiling', () => {
     const subject = profile({
       runtime_policy: policy({

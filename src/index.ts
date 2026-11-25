@@ -381,7 +381,7 @@ import { resolveEffectiveAgentProfile } from './agent-profile-runtime.js';
 import { toContainerAgentProfile } from './container-agent-profile.js';
 import {
   OrgCapabilityActorError,
-  resolveOrgCapabilityActorUserId,
+  resolveConversationMemberActorUserId,
   resolveOrgEffectiveAgentProfile,
   type OrgEffectiveCapabilities,
   type ResolvedOrgAgentProfile,
@@ -14572,35 +14572,30 @@ async function processAgentConversationTurn(
   updateAgentStatus(agentId, 'running');
   broadcastAgentStatus(chatJid, agentId, 'running', agent.name, agent.prompt);
 
-  // Organization member identities resolve from the native sender in IM direct
-  // messages, and from the session creator everywhere else.
+  // A member-type conversation has exactly one user: its creator. The actor is
+  // only resolved when this turn's source is that person; IM group/topic
+  // contexts are refused outright because no single member owns them.
+  const boundAgentProfile = getAgentProfileForWorkspace(
+    effectiveGroup.folder,
+    effectiveGroup.created_by,
+    agentId,
+  );
   const profileChannelContext = resolveBatchChannelContext(
     missedMessages,
     chatJid,
     agentId,
   );
-  const dmSenderIds =
-    profileChannelContext?.chat.type === 'p2p'
-      ? [
-          profileChannelContext.sender?.openId,
-          profileChannelContext.sender?.userId,
-          profileChannelContext.sender?.unionId,
-        ]
-      : [];
-  const orgAgentProfile = resolveTurnOrgProfile(
-    getAgentProfileForWorkspace(
-      effectiveGroup.folder,
-      effectiveGroup.created_by,
-      agentId,
-    ),
-    {
-      actorUserId: resolveOrgCapabilityActorUserId({
-        runtimeAgentId: dmSenderIds.length > 0 ? null : agentId,
-        channelAccountId: profileChannelContext?.channelAccountId,
-        senderImIds: dmSenderIds,
-      }),
-    },
-  );
+  const orgActorUserId =
+    boundAgentProfile?.run_as === 'member'
+      ? resolveConversationMemberActorUserId({
+          runtimeAgentId: agentId,
+          channelContext: profileChannelContext,
+          messageSenders: missedMessages.map((message) => message.sender),
+        })
+      : undefined;
+  const orgAgentProfile = resolveTurnOrgProfile(boundAgentProfile, {
+    actorUserId: orgActorUserId,
+  });
   if (orgAgentProfile && 'refused' in orgAgentProfile) {
     throw new Error(
       '这个智能体需要组织成员身份，但当前会话无法解析出成员，已拒绝本轮运行。',
