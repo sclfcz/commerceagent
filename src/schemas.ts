@@ -24,6 +24,7 @@ const ChannelCredentialsSchema = z
   );
 
 export const ChannelAccountCreateSchema = z.object({
+  org_id: z.string().trim().min(1).max(128).optional(),
   provider: ChannelProviderSchema,
   name: z.string().trim().min(1).max(80),
   enabled: z.boolean().optional().default(true),
@@ -271,6 +272,7 @@ export const AdditionalMountCreateSchema = z
 
 export const GroupCreateSchema = z.object({
   name: z.string().min(1).max(MAX_GROUP_NAME_LEN),
+  org_id: z.string().min(1).max(128).optional(),
   agent_profile_id: z
     .string()
     .optional()
@@ -383,6 +385,7 @@ function validatePromptModeCompatibility(
 export const AgentProfileCreateSchema = z
   .object({
     name: z.string().trim().min(1).max(80),
+    org_id: z.string().min(1).max(128).optional(),
     /** Explicitly disambiguates four-part clients from legacy identity_prompt. */
     prompt_schema_version: z.literal(2).optional(),
     identity_prompt: AgentPromptTextSchema.optional(),

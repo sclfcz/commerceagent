@@ -28,6 +28,7 @@ import {
   getCachedSessionWithUser,
   invalidateSessionCache,
 } from './web-context.js';
+import { can } from './org-acl.js';
 
 // Schemas
 import {
@@ -64,6 +65,7 @@ import agentProfileRoutes from './routes/agent-profiles.js';
 import workspaceRoutes from './routes/workspaces.js';
 import { usage as usageRoutes } from './routes/usage.js';
 import billingRoutes from './routes/billing.js';
+import { orgRoutes } from './routes/orgs.js';
 import bugReportRoutes from './routes/bug-report.js';
 import channelAccountRoutes, {
   injectChannelAccountDeps,
@@ -88,6 +90,7 @@ import {
   updateChatName,
   listQueuedFollowUps,
   setMessageFollowUp,
+  getWorkspaceAgentProfileId,
 } from './db.js';
 import { getGroupAllowedUserIds } from './group-broadcast-acl.js';
 import {
@@ -283,6 +286,7 @@ app.route('/api/groups', workspaceConfigRoutes); // Workspace config under /api/
 app.route('/api', monitorRoutes);
 app.route('/api/usage', usageRoutes);
 app.route('/api/billing', billingRoutes);
+app.route('/api/orgs', orgRoutes);
 app.route('/api/bug-report', bugReportRoutes);
 app.route('/api/channel-accounts', channelAccountRoutes);
 
@@ -1733,6 +1737,31 @@ function setupWebSocket(server: any): WebSocketServer {
           if (swMatch && deps?.handleSpawnCommand) {
             const spawnMessage = swMatch[2].trim();
             if (spawnMessage) {
+              const actor = { id: session.user_id, role: session.role };
+              if (
+                targetGroup &&
+                !canModifyGroup(actor, { ...targetGroup, jid: chatJid })
+              ) {
+                sendWsError(
+                  'Only members with workspace.edit can spawn tasks',
+                  chatJid,
+                );
+                return;
+              }
+              const spawnProfileId = targetGroup
+                ? getWorkspaceAgentProfileId(targetGroup.folder)
+                : undefined;
+              if (
+                spawnProfileId &&
+                !can(
+                  actor,
+                  { type: 'profile', id: spawnProfileId },
+                  'agent.use',
+                )
+              ) {
+                sendWsError('无权使用该工作区的 Agent', chatJid);
+                return;
+              }
               try {
                 // For agent tab, include agentId in chatJid so spawn resolves the right workspace
                 const effectiveChatJid = agentId
@@ -1908,6 +1937,10 @@ function setupWebSocket(server: any): WebSocketServer {
             const groupWithJid = { ...group, jid: chatJid };
             if (
               !canAccessGroup(
+                { id: session.user_id, role: session.role },
+                groupWithJid,
+              ) ||
+              !canModifyGroup(
                 { id: session.user_id, role: session.role },
                 groupWithJid,
               )

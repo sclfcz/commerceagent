@@ -23,6 +23,7 @@
 | `/api/groups`                      | `src/routes/workspace-config.ts` | 项目 Skills/MCP               |
 | `/api/workspaces`                  | `src/routes/workspaces.ts`       | Agent-first 工作区投影        |
 | `/api/agent-profiles`              | `src/routes/agent-profiles.ts`   | 产品级 Agent                  |
+| `/api/orgs`                        | `src/routes/orgs.ts`             | 组织、成员、岗位与邀请        |
 | `/api/channel-accounts`            | `src/routes/channel-accounts.ts` | 多渠道账号                    |
 | `/api/config`                      | `src/routes/config.ts`           | Provider、系统与兼容渠道配置  |
 | `/api/tasks`                       | `src/routes/tasks.ts`            | 定时任务和运行                |
@@ -37,6 +38,37 @@
 | `/api/browse`                      | `src/routes/browse.ts`           | Host 目录选择                 |
 | `/api`                             | `src/routes/monitor.ts`          | 健康、状态和 Docker 构建      |
 | `/api/messages`、`/api/follow-ups` | `src/web.ts`                     | 消息发送和 Follow-up          |
+
+## 组织与岗位
+
+多租户组织模型以 `organizations` 为租户边界，岗位权限由 `org_roles.permissions`
+决定。个人组织 ID 为 `personal:<userId>`，固定本人且不开放邀请或转让；团队组织可
+邀请成员并按岗位授权。资源授权统一走 `src/org-acl.ts` 的 `can()`，`org_id` 为
+NULL、资源不存在或调用者无权时统一返回 `404`。
+
+| 路由                                  | 方法   | 权限                                   |
+| ------------------------------------- | ------ | -------------------------------------- |
+| `/api/orgs`                           | GET    | Login，只列自己已加入的 active 组织    |
+| `/api/orgs`                           | POST   | Login，创建团队组织并成为 owner        |
+| `/api/orgs/current`                   | GET    | Login，个人默认组织                    |
+| `/api/orgs/:orgId`                    | GET    | 已加入组织                             |
+| `/api/orgs/:orgId/members`            | GET    | `org.members.manage`                   |
+| `/api/orgs/:orgId/invites`            | POST   | `org.members.manage`，一次性、带时效   |
+| `/api/orgs/invites/redeem`            | POST   | Login，消费组织邀请码后成为成员        |
+| `/api/orgs/:orgId/members/:userId`    | PATCH  | `org.members.manage`，不能改 owner     |
+| `/api/orgs/:orgId/members/:userId`    | DELETE | `org.members.manage`，不能移除 owner   |
+| `/api/orgs/:orgId/transfer-ownership` | POST   | 仅团队组织现任 owner                   |
+| `/api/orgs/:orgId/roles`              | GET    | `org.members.manage`                   |
+| `/api/orgs/:orgId/roles/:roleId`      | GET    | `org.members.manage`                   |
+| `/api/orgs/:orgId/roles`              | POST   | `org.manage`，仅自定义岗位             |
+| `/api/orgs/:orgId/roles/:roleId`      | PATCH  | `org.manage`，仅自定义岗位             |
+| `/api/orgs/:orgId/roles/:roleId`      | DELETE | `org.manage`；内置或在用岗位返回 `409` |
+
+岗位权限点：控制面 `org.manage`、`org.members.manage`、`org.billing.view`、
+`org.billing.manage`、`workspace.create`、`workspace.edit`、`workspace.delete`、
+`agent.edit`、`agent.publish`、`channel.manage`、`task.manage`、`memory.manage`、
+`usage.view`；使用面 `workspace.use`、`agent.use`。内置岗位为 `owner`、`admin`、
+`operator`、`support`。组织邀请码与平台报名邀请码双向隔离。
 
 ## 认证
 

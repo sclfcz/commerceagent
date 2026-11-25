@@ -3,36 +3,39 @@
 本文档描述当前授权边界。具体中间件和条件分支以代码为准：
 
 - Cookie 与 Permission Middleware：`src/web-context.ts`
+- 组织权限判断：`src/org-acl.ts` 的 `can(user, resource, permission)`
 - 资源级工作区判断：`canAccessGroup()`、`canModifyGroup()`、`canDeleteGroup()`
-- IM Owner 命令：`src/im-command-utils.ts`
+  （分别委托 `workspace.use`、`workspace.edit`、`workspace.delete`）
+- IM Owner 命令：`src/im-command-utils.ts`、`src/index.ts` 的 `handleCommand()`
 - 渠道响应对象：`src/im-audience-policy.ts`
 - 路由实现：`src/routes/` 与 `src/web.ts`
 
 ## 1. 权限层次
 
-| 层次     | 代码入口                     | 含义                                   |
-| -------- | ---------------------------- | -------------------------------------- |
-| Public   | 无 `authMiddleware`          | 无需登录                               |
-| Login    | `authMiddleware`             | 有效登录 Session                       |
-| Access   | `canAccessGroup`             | 当前用户可以查看和使用工作区           |
-| Modify   | `canModifyGroup`             | 当前用户是工作区 owner                 |
-| Delete   | `canDeleteGroup`             | 当前用户是 owner 且不是 Home Workspace |
-| Host     | `hasHostExecutionPermission` | admin 角色                             |
-| System   | `systemConfigMiddleware`     | `manage_system_config`                 |
-| Users    | `usersManageMiddleware`      | `manage_users`                         |
-| Invites  | `inviteManageMiddleware`     | `manage_invites`                       |
-| Audit    | `auditViewMiddleware`        | `view_audit_log`                       |
-| Billing  | Billing Middleware           | `manage_billing`                       |
-| IM Owner | `owner_im_id` 比对           | 当前渠道原生 sender 是记录的主人       |
+| 层次     | 代码入口                      | 含义                                               |
+| -------- | ----------------------------- | -------------------------------------------------- |
+| Public   | 无 `authMiddleware`           | 无需登录                                           |
+| Login    | `authMiddleware`              | 有效登录 Session                                   |
+| Org      | `can()`                       | 组织 active 成员的岗位权限                         |
+| Access   | `canAccessGroup`              | 组织内持有 `workspace.use`                         |
+| Modify   | `canModifyGroup`              | 组织内持有 `workspace.edit`                        |
+| Delete   | `canDeleteGroup`              | 持有 `workspace.delete` 且不是 Home                |
+| Host     | `hasHostExecutionPermission`  | admin 角色                                         |
+| System   | `systemConfigMiddleware`      | `manage_system_config`                             |
+| Users    | `usersManageMiddleware`       | `manage_users`                                     |
+| Invites  | `inviteManageMiddleware`      | `manage_invites`                                   |
+| Audit    | `auditViewMiddleware`         | `view_audit_log`                                   |
+| Billing  | Billing Middleware            | `manage_billing`                                   |
+| IM Owner | `owner_im_id` 比对 + 组织成员 | 渠道原生 sender 映射到持有对应控制面权限的组织成员 |
 
 核心原则：
 
-- admin 不自动绕过工作区所有权。Home、Web Workspace 和 IM Chat 均按
-  `created_by` 隔离。
-- Host 是额外边界：有工作区权限不代表可以执行 Host 操作。
-- 非 owner 的用户即使拥有系统级 Permission，也不能读取或修改其他用户工作区中的
-  Secret、环境变量和运行能力。
-- 查不到资源和无权访问资源通常都返回 `404`，避免跨用户枚举。
+- 权限来自组织成员与岗位：资源通过自身 `org_id` 定位组织，平台 `admin` 没有租户旁路。
+  个人组织 `personal:<userId>` 固定本人，团队资源由 `org_id` 共享。
+- `created_by` / `owner_user_id` 继续作为创建人和运行身份写入，但不再单独决定访问权。
+- 团队组织的工作区强制 `container` + `managed` 上下文，任何岗位都拿不到宿主机执行、
+  宿主机上下文和宿主机 Skills。
+- 查不到资源和无权访问资源统一返回 `404`，避免跨用户枚举。
 
 ## 2. Public 接口
 
@@ -56,8 +59,9 @@
 | 路由族                                              | 权限                                          |
 | --------------------------------------------------- | --------------------------------------------- |
 | `/api/auth/me`、profile、password、sessions、avatar | Login，仅本人                                 |
-| `/api/agent-profiles/*`                             | Login，仅本人 Agent                           |
-| `/api/channel-accounts/*`                           | Login，仅本人渠道账号                         |
+| `/api/agent-profiles/*`                             | Login + 组织 `agent.use` / `agent.edit`       |
+| `/api/channel-accounts/*`                           | Login + 本人账号或组织 `channel.manage`       |
+| `/api/orgs/*`                                       | Login + 组织岗位，见 4.7                      |
 | `/api/skills/*`                                     | Login，仅本人用户 Skills                      |
 | 用户级 `/api/mcp-servers/*`                         | Login，仅本人配置                             |
 | Workspace Memory v2                                 | Login + Workspace owner ACL，见 4.5           |
@@ -79,12 +83,13 @@
 
 ### 4.1 Access
 
-`canAccessGroup()` 对所有角色使用同一规则：
+`canAccessGroup()` 委托 `can(user, resource, 'workspace.use')`：
 
-- Home Workspace：仅 `created_by`。
-- Web Workspace：仅创建者。
-- IM Chat：优先使用自身 `created_by`；旧记录没有 owner 时，只允许通过同 folder
-  的 Home Workspace 解析 owner；解析失败默认拒绝。
+- 资源先按持久化 `org_id` 定位组织；`org_id` 为 NULL、组织停用、成员 inactive 或
+  非成员一律拒绝。
+- Home Workspace 仍要求 `created_by === user.id`（个人 Home 边界）。
+- 团队工作区要求调用者所在组织持有 `workspace.use`；团队 Host 工作区一律拒绝。
+- 旧 IM 记录的组织由 migration 回填，仍无法解析的行默认拒绝。
 
 需要 Access 的典型操作：
 
@@ -102,7 +107,8 @@ Host Workspace 在 Access 之外还要求 admin。
 
 ### 4.2 Modify
 
-`canModifyGroup()` 是 owner-only。需要 Modify 的典型操作：
+`canModifyGroup()` 要求 `workspace.edit`；个人组织默认只有 owner 持有，团队由岗位决定。
+需要 Modify 的典型操作：
 
 - 重命名、切换 Agent、修改执行方式
 - stop、interrupt、reset-session、clear-history
@@ -115,12 +121,17 @@ Pin 是当前用户自己的偏好，只要求 Access，不修改共享工作区
 
 ### 4.3 Delete
 
-Home Workspace 永远不可删除。其他工作区必须通过 Modify，删除过程会：
+Home Workspace 永远不可删除。其他工作区必须持有 `workspace.delete`，删除过程会：
 
 1. 暂停相关序列化键。
 2. 停止工作区、Runtime Session 和虚拟任务 Runner。
 3. 删除数据库、文件和绑定状态。
 4. 仅在提交成功后丢弃被暂停的旧工作；失败则恢复。
+
+渠道来源是独立资源：`unbind_channels=true` 解绑挂载的 IM 会话、直接删除 IM 会话
+记录，除了工作区权限还要求在该渠道账号所属组织持有 `channel.manage`，否则按不可
+访问返回 404。重绑目标必须存在且与渠道来源同组织；跨租户或失效的旧目标改为解绑，
+不会把机器人重新指向别的组织。
 
 自定义 AgentProfile 创建后默认不拥有 Workspace，因此也没有可访问的 Session 或
 Workspace Memory。只有 owner 显式新建/迁移非 Home Workspace 才建立归属；迁移时
@@ -221,7 +232,7 @@ read-only 投影按 host-issued turn ID 精确匹配当前或已接纳的 queued
 | `/api/billing/admin/*`                            | `manage_billing`                                   |
 | `/api/docker/pull`、运行监控管理                  | `manage_system_config`                             |
 | `/api/status/channel-outbox/*` 人工裁决           | `manage_system_config`                             |
-| `POST /api/groups/:jid/reset-owner`               | admin break-glass，同时仍验证目标资源              |
+| `POST /api/groups/:jid/reset-owner`               | 个人组织：admin；团队 IM：来源 `channel.manage`    |
 
 系统 MCP 默认仅 admin 可用；只有显式设置为 shared 后，普通成员的 Agent 才能进入
 有效能力清单。API 不回传 Secret 明文。
@@ -270,7 +281,9 @@ Owner Claim：
 - 未认领群聊不会让“第一个发命令的人”自动成为 owner。
 - 群聊用 `/owner_mention` 显式认领。
 - `/release_owner` 清除 owner 与 allowlist，并把 legacy `owner_mentioned` 降级。
-- admin 的 `reset-owner` 是 owner 离群/换号后的 break-glass。
+- `reset-owner` 是 owner 离群/换号后的 break-glass。个人组织保留平台 admin 门禁；
+  团队 IM 只承认渠道来源组织的 `channel.manage`，平台角色本身不能跨团队重置，
+  资源归属无法解析时统一 404。
 
 ## 9. IM 命令
 

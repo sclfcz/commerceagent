@@ -13,11 +13,8 @@ import type {
   MessageCursor,
   UserSessionWithUser,
 } from './types.js';
-import {
-  getJidsByFolder,
-  getRegisteredGroup,
-  getSessionWithUser,
-} from './db.js';
+import { getSessionWithUser } from './db.js';
+import { can } from './org-acl.js';
 import type { WhatsAppConnectionState } from './whatsapp.js';
 import type { ChannelAccount } from './types.js';
 import type { ChannelAccountSecret } from './channel-account-secrets.js';
@@ -348,72 +345,23 @@ export function hasHostExecutionPermission(user: AuthUser): boolean {
   return user.role === 'admin';
 }
 
-/**
- * Check if a user can access (view messages, send messages to) a group.
- * All users (including admin) follow the same visibility rules:
- * - is_home groups → only the owner (created_by) can access
- * - IM groups → only the owner
- * - Web groups → only the creator
- */
 export function canAccessGroup(
   user: { id: string; role: UserRole },
   group: RegisteredGroup & { jid: string },
 ): boolean {
-  if (group.is_home) return group.created_by === user.id;
-  // IM groups: check ownership if created_by is set.
-  // For legacy rows without created_by, resolve owner from sibling home group.
-  if (!group.jid.startsWith('web:')) {
-    if (group.created_by === user.id) return true;
-    if (group.created_by) return false;
-    const siblingJids = getJidsByFolder(group.folder);
-    for (const jid of siblingJids) {
-      if (jid === group.jid) continue;
-      const sibling = getRegisteredGroup(jid);
-      if (sibling?.is_home && sibling.created_by) {
-        return sibling.created_by === user.id;
-      }
-    }
-    // Ownership cannot be resolved for this IM group → deny by default.
-    return false;
-  }
-  return group.created_by === user.id;
+  return can(user, { type: 'group', id: group.jid }, 'workspace.use');
 }
 
-/**
- * Check if a user can modify (rename, reset) a group.
- * - Users can modify their own home group.
- * - Users can modify web groups they created.
- * - IM groups can be modified by their owner (created_by).
- */
 export function canModifyGroup(
   user: { id: string; role: UserRole },
   group: RegisteredGroup & { jid: string },
 ): boolean {
-  if (group.is_home) return group.created_by === user.id;
-  if (!group.jid.startsWith('web:')) {
-    if (group.created_by) return group.created_by === user.id;
-    // Sibling home group fallback for legacy IM groups auto-bound to a home folder.
-    const siblingJids = getJidsByFolder(group.folder);
-    for (const jid of siblingJids) {
-      if (jid === group.jid) continue;
-      const sibling = getRegisteredGroup(jid);
-      if (sibling?.is_home && sibling.created_by) {
-        return sibling.created_by === user.id;
-      }
-    }
-    return false;
-  }
-  return group.created_by === user.id;
+  return can(user, { type: 'group', id: group.jid }, 'workspace.edit');
 }
 
-/**
- * Check if a user can delete a group.
- * - is_home groups cannot be deleted by anyone.
- */
 export function canDeleteGroup(
   user: { id: string; role: UserRole },
   group: RegisteredGroup & { jid: string },
 ): boolean {
-  if (group.is_home) return false;
-  return canModifyGroup(user, group);
+  return can(user, { type: 'group', id: group.jid }, 'workspace.delete');
 }

@@ -18,6 +18,7 @@ import {
   refineAgentProfilePrompt,
 } from '../agent-profile-generator.js';
 import { logger } from '../logger.js';
+import { can, getResourceOrgId, isPersonalOrgId } from '../org-acl.js';
 import { DATA_DIR } from '../config.js';
 import { buildAgentCapabilityPreview } from '../agent-capability-preview.js';
 import {
@@ -35,8 +36,11 @@ import {
 import {
   archiveAgentProfile,
   createAgentProfile,
+  getAgentProfile,
   getAgentProfilePromptVersion,
   getAgentProfileForUser,
+  getOrgStore,
+  listAgentProfilesForOrg,
   getAgent,
   getAllRegisteredGroups,
   getOrCreateDefaultAgentProfile,
@@ -115,8 +119,51 @@ function usesFourPartPromptPayload(input: {
   );
 }
 
+/** A profile is manageable only through its current organization role. */
+function manageableProfile(user: AuthUser, id: string) {
+  const profile = getAgentProfile(id);
+  return profile &&
+    profile.status === 'active' &&
+    can(user, { type: 'profile', id }, 'agent.edit')
+    ? profile
+    : undefined;
+}
+
 agentProfileRoutes.get('/', authMiddleware, (c) => {
   const user = c.get('user') as AuthUser;
+  const requestedOrgId = c.req.query('orgId');
+  if (requestedOrgId && !isPersonalOrgId(requestedOrgId)) {
+    if (!can(user, { type: 'org', id: requestedOrgId }, 'agent.use')) {
+      return c.json({ error: 'Not found' }, 404);
+    }
+    const canEdit = can(
+      user,
+      { type: 'org', id: requestedOrgId },
+      'agent.edit',
+    );
+    const profiles = listAgentProfilesForOrg(requestedOrgId).map((profile) =>
+      canEdit
+        ? profile
+        : {
+            id: profile.id,
+            owner_user_id: profile.owner_user_id,
+            name: profile.name,
+            avatar_emoji: profile.avatar_emoji,
+            avatar_color: profile.avatar_color,
+            avatar_url: profile.avatar_url,
+            version: profile.version,
+            is_default: profile.is_default,
+            status: profile.status,
+            created_at: profile.created_at,
+            updated_at: profile.updated_at,
+          },
+    );
+    return c.json({
+      profiles,
+      model_configs: [],
+      default_model_config_id: null,
+    });
+  }
   const profiles = listAgentProfilesForUser(user.id);
   const providers = getProviders();
   const defaultModelConfigId = getDefaultProviderId();
@@ -229,6 +276,18 @@ agentProfileRoutes.post('/', authMiddleware, async (c) => {
   if (!parsed.success) {
     return c.json({ error: 'Invalid request body' }, 400);
   }
+  const orgId = parsed.data.org_id ?? getOrgStore().getPersonalOrgId(user.id);
+  if (!orgId || !can(user, { type: 'org', id: orgId }, 'agent.edit')) {
+    return c.json({ error: 'Not found' }, 404);
+  }
+  if (
+    !isPersonalOrgId(orgId) &&
+    (parsed.data.runtime_policy?.context?.source === 'host_claude' ||
+      parsed.data.runtime_policy?.skills?.host?.mode === 'custom' ||
+      parsed.data.runtime_policy?.skills?.host?.mode === 'inherit')
+  ) {
+    return c.json({ error: '团队智能体不能使用宿主机上下文或宿主机技能' }, 409);
+  }
   if (isUnauthorizedHostClaudeContext(user, parsed.data.runtime_policy)) {
     return c.json({ error: 'host_claude context requires an admin role' }, 403);
   }
@@ -272,6 +331,7 @@ agentProfileRoutes.post('/', authMiddleware, async (c) => {
         );
       }
       const profile = createAgentProfile({
+        orgId,
         ownerUserId: user.id,
         name: parsed.data.name,
         ...(usesFourPartPromptPayload(parsed.data)
@@ -327,7 +387,7 @@ agentProfileRoutes.post(
   async (c) => {
     const user = c.get('user') as AuthUser;
     const id = c.req.param('id');
-    const existing = getAgentProfileForUser(id, user.id);
+    const existing = manageableProfile(user, id);
     if (!existing) return c.json({ error: '智能体配置不存在' }, 404);
     const body = (await c.req.json().catch(() => ({}))) as Record<
       string,
@@ -455,7 +515,7 @@ agentProfileRoutes.post(
   async (c) => {
     const user = c.get('user') as AuthUser;
     const id = c.req.param('id');
-    const profile = getAgentProfileForUser(id, user.id);
+    const profile = manageableProfile(user, id);
     if (!profile) return c.json({ error: '智能体配置不存在' }, 404);
     if (profile.is_default) {
       return c.json(
@@ -489,7 +549,9 @@ agentProfileRoutes.post(
     fs.writeFileSync(temporary, Buffer.from(await file.arrayBuffer()));
     fs.renameSync(temporary, destination);
     const avatarUrl = `/api/auth/avatars/${filename}`;
-    const updated = updateAgentProfile(id, user.id, { avatarUrl });
+    const updated = updateAgentProfile(id, profile.owner_user_id, {
+      avatarUrl,
+    });
     removeProfileAvatarFiles(id, filename);
     return c.json({ profile: updated, avatarUrl });
   },
@@ -498,7 +560,7 @@ agentProfileRoutes.post(
 agentProfileRoutes.delete('/:id/avatar', authMiddleware, (c) => {
   const user = c.get('user') as AuthUser;
   const id = c.req.param('id');
-  const profile = getAgentProfileForUser(id, user.id);
+  const profile = manageableProfile(user, id);
   if (!profile) return c.json({ error: '智能体配置不存在' }, 404);
   if (profile.is_default) {
     return c.json(
@@ -506,7 +568,9 @@ agentProfileRoutes.delete('/:id/avatar', authMiddleware, (c) => {
       400,
     );
   }
-  const updated = updateAgentProfile(id, user.id, { avatarUrl: null });
+  const updated = updateAgentProfile(id, profile.owner_user_id, {
+    avatarUrl: null,
+  });
   removeProfileAvatarFiles(id);
   return c.json({ profile: updated });
 });
@@ -514,7 +578,7 @@ agentProfileRoutes.delete('/:id/avatar', authMiddleware, (c) => {
 agentProfileRoutes.post('/:id/refine-prompt', authMiddleware, async (c) => {
   const user = c.get('user') as AuthUser;
   const id = c.req.param('id');
-  const profile = getAgentProfileForUser(id, user.id);
+  const profile = manageableProfile(user, id);
   if (!profile) return c.json({ error: '智能体配置不存在' }, 404);
 
   const body = await c.req.json().catch(() => ({}));
@@ -595,7 +659,7 @@ agentProfileRoutes.patch('/:id', authMiddleware, async (c) => {
         // Membership mutations for this profile use the same lock. Reading the
         // profile and workspace snapshot here prevents a new A-owned workspace
         // from being published between snapshot and post-commit cleanup.
-        const existing = getAgentProfileForUser(id, user.id);
+        const existing = manageableProfile(user, id);
         if (!existing) return c.json({ error: '智能体配置不存在' }, 404);
         const modelSelection = parsed.data.model_config_id
           ? resolveModelConfigSelection(parsed.data.model_config_id)
@@ -694,7 +758,7 @@ agentProfileRoutes.patch('/:id', authMiddleware, async (c) => {
                   ? { identityPrompt: parsed.data.identity_prompt }
                   : { agentsPrompt: parsed.data.identity_prompt }),
               };
-          return updateAgentProfile(id, user.id, {
+          return updateAgentProfile(id, existing.owner_user_id, {
             name: parsed.data.name,
             ...promptUpdates,
             promptMode:
@@ -713,7 +777,7 @@ agentProfileRoutes.patch('/:id', authMiddleware, async (c) => {
         let profile;
         const deps = getWebDeps();
         const profileWorkspaces = deps
-          ? listWorkspaceGroupsForAgentProfile(user.id, id)
+          ? listWorkspaceGroupsForAgentProfile(existing.owner_user_id, id)
           : [];
         const runtimeWasSafetyBlocked =
           deps != null &&
@@ -784,9 +848,11 @@ agentProfileRoutes.patch('/:id', authMiddleware, async (c) => {
 agentProfileRoutes.get('/:id/prompt-versions', authMiddleware, (c) => {
   const user = c.get('user') as AuthUser;
   const id = c.req.param('id');
-  const profile = getAgentProfileForUser(id, user.id);
+  const profile = manageableProfile(user, id);
   if (!profile) return c.json({ error: '智能体配置不存在' }, 404);
-  return c.json({ versions: listAgentProfilePromptVersions(id, user.id) });
+  return c.json({
+    versions: listAgentProfilePromptVersions(id, profile.owner_user_id),
+  });
 });
 
 agentProfileRoutes.post(
@@ -801,9 +867,13 @@ agentProfileRoutes.post(
     }
 
     return withAgentProfileLocks([id], async () => {
-      const existing = getAgentProfileForUser(id, user.id);
+      const existing = manageableProfile(user, id);
       if (!existing) return c.json({ error: '智能体配置不存在' }, 404);
-      const target = getAgentProfilePromptVersion(id, user.id, version);
+      const target = getAgentProfilePromptVersion(
+        id,
+        existing.owner_user_id,
+        version,
+      );
       if (!target) return c.json({ error: 'Prompt version not found' }, 404);
 
       const promptChanged =
@@ -813,7 +883,7 @@ agentProfileRoutes.post(
         target.tools_prompt !== existing.tools_prompt ||
         target.prompt_mode !== existing.prompt_mode;
       const commit = () =>
-        updateAgentProfile(id, user.id, {
+        updateAgentProfile(id, existing.owner_user_id, {
           identityPrompt: target.identity_prompt,
           soulPrompt: target.soul_prompt,
           agentsPrompt: target.agents_prompt,
@@ -891,7 +961,9 @@ agentProfileRoutes.delete('/:id', authMiddleware, async (c) => {
     // Target-profile validation in create/migrate is repeated under this same
     // lock, so either archive wins and publication is rejected, or membership
     // wins and archive observes the mapping and returns 409.
-    const result = archiveAgentProfile(id, user.id);
+    const target = manageableProfile(user, id);
+    if (!target) return c.json({ error: '智能体配置不存在' }, 404);
+    const result = archiveAgentProfile(id, target.owner_user_id);
     if (result === 'not_found') {
       return c.json({ error: '智能体配置不存在' }, 404);
     }
@@ -925,12 +997,12 @@ agentProfileRoutes.post('/:id/runtime-cleanup', authMiddleware, async (c) => {
     [SYSTEM_CAPABILITY_LOCK_KEY, userCapabilityLockKey(user.id)],
     () =>
       withAgentProfileLocks([id], async () => {
-        const profile = getAgentProfileForUser(id, user.id);
+        const profile = manageableProfile(user, id);
         if (!profile) return c.json({ error: '智能体配置不存在' }, 404);
 
         const deps = getWebDeps();
         const profileWorkspaces = deps
-          ? listWorkspaceGroupsForAgentProfile(user.id, id)
+          ? listWorkspaceGroupsForAgentProfile(profile.owner_user_id, id)
           : [];
         if (!deps || profileWorkspaces.length === 0) {
           return c.json({
@@ -1000,17 +1072,28 @@ agentProfileRoutes.get('/:id/workspaces', authMiddleware, async (c) => {
   const user = c.get('user') as AuthUser;
   const id = c.req.param('id');
   return withAgentProfileLocks([id], () => {
-    const profile = getAgentProfileForUser(id, user.id);
+    const profile = manageableProfile(user, id);
     if (!profile) return c.json({ error: '智能体配置不存在' }, 404);
 
-    const defaultProfile = getOrCreateDefaultAgentProfile(user.id);
+    const profileOrgId = getResourceOrgId({ type: 'profile', id });
     const groups = getAllRegisteredGroups();
     const workspaces = Object.entries(groups)
       .filter(([jid, group]) => {
         if (!jid.startsWith('web:')) return false;
-        if (group.created_by !== user.id) return false;
+        if (
+          !profileOrgId ||
+          getResourceOrgId({ type: 'group', id: jid }) !== profileOrgId
+        ) {
+          return false;
+        }
+        if (!can(user, { type: 'group', id: jid }, 'workspace.edit')) {
+          return false;
+        }
         const mapped =
-          getWorkspaceAgentProfileId(group.folder) ?? defaultProfile.id;
+          getWorkspaceAgentProfileId(group.folder) ??
+          (group.is_home && group.created_by
+            ? getOrCreateDefaultAgentProfile(group.created_by).id
+            : null);
         return mapped === id;
       })
       .map(([jid, group]) => ({

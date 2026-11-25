@@ -91,6 +91,29 @@ async function memoryDatabase() {
 
 beforeAll(async () => {
   db.initDatabase();
+  seedOrgTestUsers();
+
+  // Organization ACL resolves permissions from real users and memberships.
+  function seedOrgTestUsers(): void {
+    for (const entry of [
+      { id: 'e2e-owner', role: 'member', status: 'active' },
+    ] as const) {
+      try {
+        db.createUser({
+          id: entry.id,
+          username: entry.id,
+          password_hash: 'hash',
+          display_name: entry.id,
+          role: entry.role,
+          status: entry.status,
+          created_at: '2026-01-01T00:00:00.000Z',
+          updated_at: '2026-01-01T00:00:00.000Z',
+        } as Parameters<typeof db.createUser>[0]);
+      } catch {
+        /* already present */
+      }
+    }
+  }
   register();
   db.ensureChatExists(CHAT_JID);
   await memoryStore.initWorkspaceMemoryStore();

@@ -16,6 +16,13 @@ vi.mock('../src/db.js', () => ({
     [...state.groups.entries()]
       .filter(([, group]) => group.folder === folder)
       .map(([jid]) => jid),
+  // These fixtures model legacy personal rows; organization lookup is absent.
+  readResourceOrgId: () => null,
+  getOrgStore: () => ({
+    getOrganization: () => undefined,
+    listOrgMembers: () => [],
+    getActiveMemberRole: () => undefined,
+  }),
 }));
 
 const { getGroupAllowedUserIds } =

@@ -36,22 +36,25 @@ export interface TaskAclDeps {
     user: { id: string; role: UserRole },
     group: RegisteredGroup & { jid: string },
   ) => boolean;
+  /** Task-scoped control permission; a workspace shortcut is not enough. */
+  canManageTask: (
+    actor: TaskAclActor,
+    task: { id?: string; group_folder: string; chat_jid: string },
+  ) => boolean;
 }
 
 /**
- * Two paths are allowed:
- *  - the target is the agent's own workspace folder, which is definitionally
- *    inside its scope; or
- *  - the workspace owner behind this IPC root also owns the target group.
+ * The actor behind this IPC root must have `workspace.use` on the target.
+ * Sharing a folder with the target is not a shortcut: team workspaces can
+ * share a folder identity and legacy rows may carry stale owners.
  */
 export function canIpcActorAccessGroup(
-  sourceFolder: string,
+  _sourceFolder: string,
   targetJid: string,
   deps: TaskAclDeps,
 ): boolean {
   const targetGroup = deps.lookupGroup(targetJid);
   if (!targetGroup) return false;
-  if (targetGroup.folder === sourceFolder) return true;
   const actor = deps.resolveActor();
   if (!actor || actor.status !== 'active') return false;
   return deps.canAccessGroup(
@@ -66,10 +69,10 @@ export function canIpcActorAccessGroup(
  * so both surfaces agree on a given row.
  */
 export function canIpcActorManageTask(
-  sourceFolder: string,
-  task: { group_folder: string; chat_jid: string },
+  task: { id?: string; group_folder: string; chat_jid: string },
   deps: TaskAclDeps,
 ): boolean {
-  if (task.group_folder === sourceFolder) return true;
-  return canIpcActorAccessGroup(sourceFolder, task.chat_jid, deps);
+  const actor = deps.resolveActor();
+  if (!actor || actor.status !== 'active') return false;
+  return deps.canManageTask(actor, task);
 }

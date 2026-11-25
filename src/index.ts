@@ -170,6 +170,9 @@ import {
   cleanupOldDailyUsage,
   cleanupOldBillingAuditLog,
   getImContextBinding,
+  getOrgMemberImIdentity,
+  readResourceOrgId,
+  getWorkspaceAgentProfileId,
   getImContextBindingByRootMessageId,
   upsertImContextBinding,
   touchImContextBindingActivity,
@@ -359,6 +362,7 @@ import {
   getUserContextIsolationConfig,
 } from './im-context-isolation.js';
 import { canSendCrossGroupMessage as canSendCrossGroupMessagePure } from './cross-group-acl.js';
+import { can, resourcesShareOrg } from './org-acl.js';
 import {
   canIpcActorAccessGroup,
   canIpcActorManageTask,
@@ -3479,6 +3483,96 @@ async function clearSessionRuntimeFiles(
  * Returns a reply string on success, or null if command not recognized.
  * @param senderImId 发送者的 IM 标识符（如飞书 open_id），由支持的 IM 通道传入
  */
+
+/** Whether an IM chat belongs to a team organization. */
+function isTeamImGroup(chatJid: string): boolean {
+  const orgId = readResourceOrgId('group', chatJid);
+  return Boolean(orgId && !orgId.startsWith('personal:'));
+}
+
+/**
+ * Resolve the native IM sender through the channel account's member mapping and
+ * check the source workspace's channel.manage permission.
+ */
+function imSenderCanManageChannel(
+  chatJid: string,
+  senderImId?: string,
+): boolean {
+  if (!senderImId) return false;
+  const accountId =
+    (registeredGroups[chatJid] ?? getRegisteredGroup(chatJid))
+      ?.channel_account_id ??
+    parseChannelAddress(chatJid)?.channelAccountId ??
+    null;
+  if (!accountId) return false;
+  const identity = getOrgMemberImIdentity(accountId, senderImId);
+  if (!identity) return false;
+  const user = getUserById(identity.user_id);
+  return Boolean(
+    user && can(user, { type: 'group', id: chatJid }, 'channel.manage'),
+  );
+}
+
+/** Base workspace JID that an IM slash command would act on. */
+function imCommandTargetBaseJid(
+  chatJid: string,
+  group: RegisteredGroup | undefined,
+): string | null {
+  if (!group) return null;
+  if (group.target_agent_id) {
+    return getAgent(group.target_agent_id)?.chat_jid ?? null;
+  }
+  return group.target_main_jid ?? chatJid;
+}
+
+/**
+ * Control-plane permission required by an owner-gated IM command. Mirrors the
+ * REST routes: source channel.manage plus the target's workspace.edit.
+ */
+function imCommandActorAllowed(
+  user: { id: string },
+  cmd: string,
+  chatJid: string,
+  group: RegisteredGroup,
+): boolean {
+  const sourceManage = () =>
+    can(user, { type: 'group', id: chatJid }, 'channel.manage');
+  const targetBase = imCommandTargetBaseJid(chatJid, group);
+  const targetEdit = () =>
+    Boolean(targetBase) &&
+    can(user, { type: 'group', id: targetBase! }, 'workspace.edit');
+  switch (cmd) {
+    case 'clear':
+      return targetEdit();
+    case 'bind':
+    case 'unbind':
+      return sourceManage() && targetEdit();
+    case 'release_owner':
+      return sourceManage();
+    case 'new': {
+      const orgId = readResourceOrgId('group', chatJid);
+      return (
+        sourceManage() &&
+        Boolean(orgId) &&
+        can(user, { type: 'org', id: orgId! }, 'workspace.create')
+      );
+    }
+    case 'sw':
+    case 'spawn': {
+      if (!targetEdit() || !targetBase) return false;
+      const targetGroup = getRegisteredGroup(targetBase);
+      const profileId = targetGroup
+        ? getWorkspaceAgentProfileId(targetGroup.folder)
+        : undefined;
+      return (
+        !profileId || can(user, { type: 'profile', id: profileId }, 'agent.use')
+      );
+    }
+    default:
+      return false;
+  }
+}
+
 async function handleCommand(
   chatJid: string,
   command: string,
@@ -3494,6 +3588,26 @@ async function handleCommand(
   // /owner_mention stays open as the bootstrap path for unowned groups).
   let group = registeredGroups[chatJid] ?? getRegisteredGroup(chatJid);
 
+  // Resolve the real IM sender to an organization member. Commands are
+  // authorized through that member's current role permissions; the legacy
+  // owner_im_id comparison only remains as the fallback for a personal
+  // organization whose account owner is the recorded sender.
+  const sourceAccountId =
+    group?.channel_account_id ??
+    parseChannelAddress(chatJid)?.channelAccountId ??
+    null;
+  const senderIdentity =
+    sourceAccountId && senderImId
+      ? getOrgMemberImIdentity(sourceAccountId, senderImId)
+      : undefined;
+  const senderActor = senderIdentity
+    ? getUserById(senderIdentity.user_id)
+    : undefined;
+  const sourceOrgId = readResourceOrgId('group', chatJid);
+  const isTeamSource = Boolean(
+    sourceOrgId && !sourceOrgId.startsWith('personal:'),
+  );
+
   // DM auto-claim: in a 1:1 IM chat the sender is unambiguously the owner, so
   // claim them on the first owner-required command instead of forcing a
   // separate /owner_mention (pure friction for a single-person DM). Group
@@ -3504,6 +3618,7 @@ async function handleCommand(
   if (
     OWNER_REQUIRED_IM_COMMANDS.has(cmd) &&
     group &&
+    !isTeamSource &&
     !group.owner_im_id &&
     group.owner_claim_source !== 'transfer_reset' &&
     senderImId &&
@@ -3518,7 +3633,26 @@ async function handleCommand(
     );
   }
 
-  const ownerCheck = checkImOwnerCommand(cmd, group, senderImId);
+  let orgAuthorized = false;
+  if (OWNER_REQUIRED_IM_COMMANDS.has(cmd)) {
+    if (senderIdentity) {
+      orgAuthorized = Boolean(
+        senderActor &&
+        group &&
+        imCommandActorAllowed(senderActor, cmd, chatJid, group),
+      );
+      if (!orgAuthorized) {
+        return '⚠️ 只有工作区 owner 才能执行此命令';
+      }
+    } else if (isTeamSource) {
+      // A team workspace must not fall back to a chat-level owner claim.
+      return '⚠️ 只有工作区 owner 才能执行此命令';
+    }
+  }
+
+  const ownerCheck = orgAuthorized
+    ? ({ ok: true } as const)
+    : checkImOwnerCommand(cmd, group, senderImId);
   if (!ownerCheck.ok) {
     return `⚠️ ${ownerCheck.reason}`;
   }
@@ -3958,10 +4092,15 @@ function handleRequireMentionCommand(
   // owner_im_id 已存在时，无论 activation_mode 是什么，非 owner 都不能改 activation_mode：
   // 否则任意成员可以 /require_mention false 把群从 auto/when_mentioned/owner_mentioned 翻成
   // always，相当于聊天提权。owner_im_id 未设置时仍放行（bootstrap path）。
-  if (group.owner_im_id) {
-    if (!senderImId || senderImId !== group.owner_im_id) {
-      return '⚠️ 只有工作区 owner 才能修改此设置';
-    }
+  const managesChannel = imSenderCanManageChannel(chatJid, senderImId);
+  if (isTeamImGroup(chatJid)) {
+    if (!managesChannel) return '⚠️ 只有工作区 owner 才能修改此设置';
+  } else if (
+    group.owner_im_id &&
+    !managesChannel &&
+    (!senderImId || senderImId !== group.owner_im_id)
+  ) {
+    return '⚠️ 只有工作区 owner 才能修改此设置';
   }
 
   const action = rawArgs.trim().toLowerCase();
@@ -4032,7 +4171,11 @@ function handleOwnerMentionCommand(
   // /owner_mention 覆盖已存在的 owner_im_id（哪怕群组当前是 'auto' / 'always' /
   // 'when_mentioned' 模式，owner_im_id 也可能由 /allow 回填或别处设置过）。
   // 当前 sender 就是 owner 本人时允许，保持幂等。
-  if (group.owner_im_id && group.owner_im_id !== senderImId) {
+  if (
+    group.owner_im_id &&
+    group.owner_im_id !== senderImId &&
+    !imSenderCanManageChannel(chatJid, senderImId)
+  ) {
     return '⚠️ 该群组已有 owner，无法重新认领';
   }
 
@@ -4097,11 +4240,13 @@ function handleAllowCommand(
     }
   }
 
-  if (!group.owner_im_id) {
-    return '尚未识别到 owner，请先向机器人发一条私信以完成身份识别';
-  }
-  if (group.owner_im_id !== senderImId) {
-    return '只有 bot owner 才能修改白名单';
+  if (!imSenderCanManageChannel(chatJid, senderImId)) {
+    if (!group.owner_im_id) {
+      return '尚未识别到 owner，请先向机器人发一条私信以完成身份识别';
+    }
+    if (group.owner_im_id !== senderImId) {
+      return '只有 bot owner 才能修改白名单';
+    }
   }
 
   const toAdd = (mentions ?? [])
@@ -4138,7 +4283,10 @@ function handleDisallowCommand(
   const group = registeredGroups[chatJid] ?? getRegisteredGroup(chatJid);
   if (!group) return '未找到当前会话';
 
-  if (!group.owner_im_id || group.owner_im_id !== senderImId) {
+  if (
+    !imSenderCanManageChannel(chatJid, senderImId) &&
+    (!group.owner_im_id || group.owner_im_id !== senderImId)
+  ) {
     return '只有 bot owner 才能修改白名单';
   }
   if (!group.sender_allowlist || group.sender_allowlist.length === 0) {
@@ -9433,6 +9581,7 @@ async function runAgentTurn(
       status: t.status,
       next_run: t.next_run,
     })),
+    readResourceOrgId('group', chatJid),
   );
 
   // Update available groups snapshot (admin home only can see all groups)
@@ -9442,6 +9591,7 @@ async function runAgentTurn(
     isAdminHome,
     availableGroups,
     new Set(Object.keys(registeredGroups)),
+    readResourceOrgId('group', chatJid),
   );
 
   // Wrap onOutput to track session ID from streamed results
@@ -9981,6 +10131,7 @@ function canSendCrossGroupMessage(
   sourceFolder: string,
   sourceGroupEntry: RegisteredGroup | undefined,
   targetGroup: RegisteredGroup | undefined,
+  targetJid?: string,
 ): boolean {
   return canSendCrossGroupMessagePure(
     isAdminHome,
@@ -9989,6 +10140,31 @@ function canSendCrossGroupMessage(
     sourceGroupEntry,
     targetGroup,
     (jid) => registeredGroups[jid] ?? getRegisteredGroup(jid),
+    Boolean(
+      sourceGroupEntry &&
+      targetJid &&
+      resourcesShareOrg(
+        { type: 'group', id: groupJidForEntry(sourceGroupEntry) },
+        { type: 'group', id: targetJid },
+      ),
+    ),
+  );
+}
+
+function groupJidForEntry(entry: RegisteredGroup): string {
+  const byIdentity = Object.keys(registeredGroups).find(
+    (jid) => registeredGroups[jid] === entry,
+  );
+  if (byIdentity) return byIdentity;
+  return (
+    Object.keys(registeredGroups).find((jid) => {
+      const candidate = registeredGroups[jid];
+      return (
+        candidate.folder === entry.folder &&
+        candidate.created_by === entry.created_by &&
+        candidate.is_home === entry.is_home
+      );
+    }) ?? ''
   );
 }
 
@@ -10277,6 +10453,7 @@ function startIpcWatcher(): void {
                 sourceGroup,
                 sourceGroupEntry,
                 targetGroup,
+                data.chatJid,
               );
               const hostOutputRoute = routeHostIpcOutput(
                 {
@@ -10774,6 +10951,7 @@ function startIpcWatcher(): void {
                   sourceGroup,
                   sourceGroupEntry,
                   targetGroup,
+                  data.chatJid,
                 )
               ) {
                 try {
@@ -11612,13 +11790,24 @@ async function processTaskIpc(
       return { id: actor.id, role: actor.role, status: actor.status };
     },
     canAccessGroup,
+    canManageTask: (actor, task) => {
+      if (!task.id) return false;
+      const row = getTaskById(task.id);
+      return Boolean(
+        row &&
+        row.chat_jid === task.chat_jid &&
+        row.group_folder === task.group_folder &&
+        can({ id: actor.id }, { type: 'task', id: task.id }, 'task.manage'),
+      );
+    },
   };
   const ipcActorCanAccessGroupJid = (targetJid: string): boolean =>
     canIpcActorAccessGroup(sourceGroup, targetJid, taskAclDeps);
   const ipcActorCanManageTask = (task: {
+    id?: string;
     group_folder: string;
     chat_jid: string;
-  }): boolean => canIpcActorManageTask(sourceGroup, task, taskAclDeps);
+  }): boolean => canIpcActorManageTask(task, taskAclDeps);
 
   const requireAgentBuilderActor = (): AgentBuilderActor => {
     const ownerId = sourceGroupEntry?.created_by;
@@ -13725,6 +13914,7 @@ async function processTaskIpc(
             sourceGroup,
             sourceGroupEntry,
             targetGroup,
+            data.chatJid,
           )
         ) {
           logger.warn(
@@ -16570,6 +16760,7 @@ async function processAgentConversationTurn(
         status: t.status,
         next_run: t.next_run,
       })),
+      readResourceOrgId('group', agent.chat_jid),
     );
     const availableGroups = getAvailableGroups();
     writeGroupsSnapshot(
@@ -16577,6 +16768,7 @@ async function processAgentConversationTurn(
       isAdminHome,
       availableGroups,
       new Set(Object.keys(registeredGroups)),
+      readResourceOrgId('group', agent.chat_jid),
     );
 
     const ownerHomeFolder = resolveOwnerHomeFolder(effectiveGroup);
@@ -19296,6 +19488,7 @@ function resolveChannelAccountWorkspace(account: ChannelAccount): {
   return resolveChannelAccountFallbackWorkspace(account, {
     getGroup: getRegisteredGroup,
     getHome: getUserHomeGroup,
+    getOrgId: readResourceOrgId,
   });
 }
 

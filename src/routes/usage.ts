@@ -1,9 +1,10 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 
 import type { Variables } from '../web-context.js';
 import { authMiddleware } from '../middleware/auth.js';
 import {
+  getOrgStore,
   getUsageAnalytics,
   getUsageDateWindow,
   getUserById,
@@ -12,17 +13,28 @@ import {
   getUsageUsers,
   type UsageQueryFilters,
 } from '../db.js';
-import type { AuthUser } from '../types.js';
 import { isBillingEnabled } from '../billing.js';
+import { can } from '../org-acl.js';
+
+type UsageContext = Context<{ Variables: Variables }>;
 
 const usage = new Hono<{ Variables: Variables }>();
 usage.use('*', authMiddleware);
 
-function resolveUserId(
-  user: AuthUser,
-  requestedUserId?: string,
-): string | undefined {
-  return user.role === 'admin' ? requestedUserId || undefined : user.id;
+function resolveUsageScope(c: UsageContext) {
+  const user = c.get('user');
+  const requestedOrgId = c.req.query('orgId');
+  const requestedUserId = c.req.query('userId') || undefined;
+  if (requestedOrgId === undefined && user.role === 'admin') {
+    // The existing platform report is independent of tenant permissions.
+    return { orgId: undefined, userId: requestedUserId, isPersonal: false };
+  }
+  const orgId = requestedOrgId ?? getOrgStore().getPersonalOrgId(user.id);
+  if (!orgId || !can(user, { type: 'org', id: orgId }, 'usage.view')) {
+    throw new HTTPException(404, { res: c.json({ error: 'Not found' }, 404) });
+  }
+  const isPersonal = requestedOrgId === undefined;
+  return { orgId, userId: isPersonal ? user.id : requestedUserId, isPersonal };
 }
 
 function parseDays(raw?: string): number {
@@ -38,13 +50,11 @@ function isDate(value?: string): value is string {
   );
 }
 
-function queryContext(
-  c: any,
-  user: AuthUser,
-): {
+function queryContext(c: UsageContext): {
   window: ReturnType<typeof getUsageDateWindow>;
   filters: UsageQueryFilters;
 } {
+  const { orgId, userId } = resolveUsageScope(c);
   const days = parseDays(c.req.query('days'));
   const defaultWindow = getUsageDateWindow(days);
   const requestedFrom = c.req.query('from');
@@ -88,7 +98,8 @@ function queryContext(
     filters: {
       from,
       to,
-      userId: resolveUserId(user, c.req.query('userId') || undefined),
+      orgId,
+      userId,
       model: c.req.query('model') || undefined,
       agentId: c.req.query('agentId') || undefined,
       groupFolder: c.req.query('groupFolder') || undefined,
@@ -98,8 +109,8 @@ function queryContext(
 }
 
 usage.get('/stats', (c) => {
-  const user = c.get('user') as AuthUser;
-  const { window, filters } = queryContext(c, user);
+  const user = c.get('user');
+  const { window, filters } = queryContext(c);
   const data = getUsageAnalytics(filters);
   const summary = {
     ...data.summary,
@@ -117,9 +128,10 @@ usage.get('/stats', (c) => {
   const billingEnabled = isBillingEnabled();
   const billingApplicable = (() => {
     if (!billingEnabled) return false;
-    if (user.role !== 'admin') return true;
     if (!filters.userId) return true;
-    if (filters.userId === user.id) return false;
+    if (filters.userId === user.id) return user.role !== 'admin';
+    // A tenant report cannot look up platform roles for arbitrary user IDs.
+    if (filters.orgId !== undefined) return true;
     return getUserById(filters.userId)?.role === 'member';
   })();
   return c.json({
@@ -132,6 +144,7 @@ usage.get('/stats', (c) => {
       billedCostSemantics: 'actual-charge',
     },
     scope: {
+      orgId: filters.orgId ?? null,
       userId: filters.userId || null,
       model: filters.model || null,
       agentId: filters.agentId || null,
@@ -152,21 +165,18 @@ usage.get('/stats', (c) => {
 });
 
 usage.get('/models', (c) => {
-  const user = c.get('user') as AuthUser;
-  const { filters } = queryContext(c, user);
+  const { filters } = queryContext(c);
   return c.json({ models: getUsageModelsForFilters(filters) });
 });
 
 usage.get('/filters', (c) => {
-  const user = c.get('user') as AuthUser;
-  const { window, filters } = queryContext(c, user);
+  const { window, filters } = queryContext(c);
   const data = getUsageAnalytics(filters);
   return c.json({ window, ...data.attributions });
 });
 
 usage.get('/records', (c) => {
-  const user = c.get('user') as AuthUser;
-  const { window, filters } = queryContext(c, user);
+  const { window, filters } = queryContext(c);
   const page = Math.max(1, parseInt(c.req.query('page') || '1', 10) || 1);
   const pageSize = Math.min(
     Math.max(1, parseInt(c.req.query('pageSize') || '50', 10) || 50),
@@ -191,8 +201,7 @@ function csvCell(value: unknown): string {
 }
 
 usage.get('/export.csv', (c) => {
-  const user = c.get('user') as AuthUser;
-  const { window, filters } = queryContext(c, user);
+  const { window, filters } = queryContext(c);
   const count = getUsageRecordsPage(filters, 1, 1).total;
   const exportLimit = 10_000;
   if (count > exportLimit) {
@@ -235,11 +244,12 @@ usage.get('/export.csv', (c) => {
 });
 
 usage.get('/users', (c) => {
-  const user = c.get('user') as AuthUser;
-  if (user.role !== 'admin') {
+  const { orgId, isPersonal } = resolveUsageScope(c);
+  if (isPersonal) {
+    const user = c.get('user');
     return c.json({ users: [{ id: user.id, username: user.username }] });
   }
-  return c.json({ users: getUsageUsers() });
+  return c.json({ users: getUsageUsers(orgId) });
 });
 
 export { usage };

@@ -37,6 +37,7 @@ import {
   finalizeExpiredTaskRunNotificationAttempts,
   finalizeTaskRunNotificationIfPending,
   getAllTasks,
+  readResourceOrgId,
   cleanupOldTaskRunLogs,
   cleanupStaleRunningLogs,
   clearStaleTaskLeases,
@@ -1097,6 +1098,7 @@ async function runTaskInner(
       status: t.status,
       next_run: t.next_run,
     })),
+    readResourceOrgId('group', workspace.jid),
   );
 
   // Store task prompt as a user message in workspace chat so it's visible in

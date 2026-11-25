@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 import {
   canIpcActorAccessGroup,
   canIpcActorManageTask,
@@ -46,14 +46,22 @@ function deps(
     lookupGroup: (jid) => groups[jid],
     resolveActor: () => actor,
     canAccessGroup: ownershipOnlyCanAccessGroup,
+    canManageTask: () => false,
   };
 }
 
 describe('canIpcActorAccessGroup', () => {
-  test('allows the agent own workspace folder without needing an actor', () => {
+  test('does not grant access from the folder alone without an actor', () => {
     const groups = { 'web:mine': group('mine') };
     expect(
       canIpcActorAccessGroup('mine', 'web:mine', deps(groups, undefined)),
+    ).toBe(false);
+  });
+
+  test('allows the own workspace folder when its owner resolves', () => {
+    const groups = { 'web:mine': group('mine', { created_by: 'u-member' }) };
+    expect(
+      canIpcActorAccessGroup('mine', 'web:mine', deps(groups, MEMBER)),
     ).toBe(true);
   });
 
@@ -105,39 +113,48 @@ describe('canIpcActorManageTask', () => {
     chat_jid,
   });
 
-  test('allows a task belonging to the agent own workspace', () => {
+  test('does not grant task control from the folder without an actor', () => {
     expect(
-      canIpcActorManageTask(
-        'mine',
-        task('mine', 'feishu:oc_x'),
-        deps({}, undefined),
-      ),
-    ).toBe(true);
+      canIpcActorManageTask(task('mine', 'feishu:oc_x'), deps({}, undefined)),
+    ).toBe(false);
   });
 
-  test('resolves cross-workspace tasks through their bound chat', () => {
+  test('delegates an existing task to the task.manage scope', () => {
+    const canManageTask = vi.fn(() => true);
     const groups = {
       'feishu:oc_other': group('other', { created_by: 'u-member' }),
     };
+    const bound = task('other', 'feishu:oc_other');
     expect(
-      canIpcActorManageTask(
-        'mine',
-        task('other', 'feishu:oc_other'),
-        deps(groups, MEMBER),
-      ),
+      canIpcActorManageTask(bound, {
+        ...deps(groups, MEMBER),
+        canManageTask,
+      }),
     ).toBe(true);
+    expect(canManageTask).toHaveBeenCalledWith(MEMBER, bound);
   });
 
   test('denies another tenant task even for an admin actor', () => {
-    const groups = {
-      'feishu:oc_victim': group('victim', { created_by: 'u-victim' }),
-    };
+    const canManageTask = vi.fn(() => false);
+    const victim = task('victim', 'feishu:oc_victim');
     expect(
-      canIpcActorManageTask(
-        'adminhome',
-        task('victim', 'feishu:oc_victim'),
-        deps(groups, ADMIN),
-      ),
+      canIpcActorManageTask(victim, {
+        ...deps({}, ADMIN),
+        canManageTask,
+      }),
     ).toBe(false);
+    expect(canManageTask).toHaveBeenCalledWith(ADMIN, victim);
+  });
+
+  test('denies a disabled actor before consulting task.manage', () => {
+    const canManageTask = vi.fn(() => true);
+    const disabled: TaskAclActor = { ...MEMBER, status: 'disabled' };
+    expect(
+      canIpcActorManageTask(task('mine', 'feishu:oc_x'), {
+        ...deps({}, disabled),
+        canManageTask,
+      }),
+    ).toBe(false);
+    expect(canManageTask).not.toHaveBeenCalled();
   });
 });

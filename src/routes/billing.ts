@@ -4,9 +4,11 @@
 
 import { Hono } from 'hono';
 import { authMiddleware, requirePermission } from '../middleware/auth.js';
+import { can } from '../org-acl.js';
 import {
   getActiveBillingPlans,
   getAllBillingPlans,
+  getOrgStore,
   getBillingPlan,
   createBillingPlan,
   updateBillingPlan,
@@ -62,6 +64,26 @@ import type { AuthUser, BillingPlan, RedeemCode } from '../types.js';
 import { escapeCsvField } from '../utils.js';
 
 const billingRoutes = new Hono<{ Variables: Variables }>();
+
+/** Self-service billing stays with the signed-in user; the role gate protects teams. */
+function personalBillingGuard(
+  permission: 'org.billing.view' | 'org.billing.manage',
+) {
+  return async (c: any, next: any) => {
+    const user = c.get('user') as AuthUser;
+    const orgId = getOrgStore().getPersonalOrgId(user.id);
+    if (!orgId || !can(user, { type: 'org', id: orgId }, permission)) {
+      return c.json({ error: 'Not found' }, 404);
+    }
+    return next();
+  };
+}
+
+billingRoutes.use(
+  '/my/*',
+  authMiddleware,
+  personalBillingGuard('org.billing.view'),
+);
 const billingManageMiddleware = requirePermission('manage_billing');
 
 function toBillingConfig(settings: ReturnType<typeof getSystemSettings>) {
@@ -228,19 +250,24 @@ billingRoutes.get('/my/access', authMiddleware, async (c) => {
 });
 
 // POST /my/redeem — use a redeem code
-billingRoutes.post('/my/redeem', authMiddleware, async (c) => {
-  const user = c.get('user') as AuthUser;
-  const body = await c.req.json().catch(() => ({}));
-  const validation = RedeemCodeSchema.safeParse(body);
-  if (!validation.success) {
-    return c.json({ error: 'Invalid request body' }, 400);
-  }
-  const result = redeemCode(user.id, validation.data.code);
-  if (!result.success) {
-    return c.json({ error: result.message }, 400);
-  }
-  return c.json({ message: result.message });
-});
+billingRoutes.post(
+  '/my/redeem',
+  authMiddleware,
+  personalBillingGuard('org.billing.manage'),
+  async (c) => {
+    const user = c.get('user') as AuthUser;
+    const body = await c.req.json().catch(() => ({}));
+    const validation = RedeemCodeSchema.safeParse(body);
+    if (!validation.success) {
+      return c.json({ error: 'Invalid request body' }, 400);
+    }
+    const result = redeemCode(user.id, validation.data.code);
+    if (!result.success) {
+      return c.json({ error: result.message }, 400);
+    }
+    return c.json({ message: result.message });
+  },
+);
 
 // PATCH /my/auto-renew — toggle auto-renew
 billingRoutes.patch('/my/auto-renew', authMiddleware, async (c) => {

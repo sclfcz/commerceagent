@@ -17,8 +17,11 @@ import {
   createChannelAccount,
   deleteChannelAccount,
   getAllRegisteredGroups,
+  getChannelAccount,
   getChannelAccountForUser,
+  getOrgStore,
   getRegisteredGroup,
+  listChannelAccountsForOrg,
   listChannelAccountsForUser,
   updateChannelAccount,
   updateChannelAccountAuthStatus,
@@ -49,6 +52,7 @@ import {
   saveUserWhatsAppConfig,
 } from '../runtime-config.js';
 import { ensureLegacyDefaultChannelAccount } from '../channel-account-migration.js';
+import { can, getResourceOrgId, resourcesShareOrg } from '../org-acl.js';
 import { generatePairingCode } from '../telegram-pairing.js';
 import {
   isJidForChannelAccount,
@@ -384,20 +388,52 @@ function syncLegacyUserImFacade(
   }
 }
 
+/**
+ * Resolve a channel account the caller may manage: their own account, or a
+ * team account in an organization where they hold `channel.manage`.
+ */
+function authorizedAccount(
+  user: AuthUser,
+  id: string,
+): ChannelAccount | undefined {
+  const own = getChannelAccountForUser(id, user.id);
+  if (own) return own;
+  return can(user, { type: 'channel', id }, 'channel.manage')
+    ? getChannelAccount(id)
+    : undefined;
+}
+
 function validateTargets(
   user: AuthUser,
   input: {
     default_workspace_jid?: string | null;
+    org_id?: string | null;
   },
 ): string | null {
   if (input.default_workspace_jid) {
     const workspace = getRegisteredGroup(input.default_workspace_jid);
+    if (!workspace || !input.default_workspace_jid.startsWith('web:')) {
+      return 'Default workspace must be a Web workspace';
+    }
     if (
-      !workspace ||
-      !input.default_workspace_jid.startsWith('web:') ||
-      workspace.created_by !== user.id
+      !can(
+        user,
+        { type: 'workspace', id: input.default_workspace_jid },
+        'workspace.edit',
+      )
     ) {
-      return 'Default workspace does not belong to the current user';
+      return 'Default workspace is not accessible with workspace.edit';
+    }
+    const orgId =
+      input.org_id ?? getOrgStore().getPersonalOrgId(user.id) ?? undefined;
+    if (
+      orgId &&
+      !resourcesShareOrg(
+        { type: 'org', id: orgId },
+        { type: 'workspace', id: input.default_workspace_jid },
+      )
+    ) {
+      return 'Default workspace must belong to the same organization';
     }
   }
   return null;
@@ -507,8 +543,18 @@ export function ensureLegacyDefaultChannelAccounts(userId: string): void {
 routes.get('/', authMiddleware, (c) => {
   const user = c.get('user') as AuthUser;
   ensureLegacyDefaultChannelAccounts(user.id);
+  const visible = new Map<string, ChannelAccount>();
+  for (const account of listChannelAccountsForUser(user.id)) {
+    visible.set(account.id, account);
+  }
+  for (const org of getOrgStore().listActiveOrganizations(user.id)) {
+    if (!can(user, { type: 'org', id: org.id }, 'channel.manage')) continue;
+    for (const account of listChannelAccountsForOrg(org.id)) {
+      visible.set(account.id, account);
+    }
+  }
   return c.json({
-    accounts: listChannelAccountsForUser(user.id).map(publicAccount),
+    accounts: [...visible.values()].map(publicAccount),
   });
 });
 
@@ -530,7 +576,23 @@ routes.post('/', authMiddleware, async (c) => {
   // historical unscoped JID connector to disappear on this boot.
   ensureLegacyDefaultChannelAccounts(user.id);
 
-  const targetError = validateTargets(user, parsed.data);
+  let orgId: string | undefined;
+  if (parsed.data.org_id) {
+    if (!can(user, { type: 'org', id: parsed.data.org_id }, 'channel.manage')) {
+      return c.json({ error: 'Organization not found' }, 404);
+    }
+    orgId = parsed.data.org_id;
+  } else {
+    orgId = getOrgStore().getPersonalOrgId(user.id) ?? undefined;
+  }
+  if (orgId && !orgId.startsWith('personal:') && parsed.data.is_default) {
+    return c.json(
+      { error: 'Team channel accounts cannot be personal defaults' },
+      400,
+    );
+  }
+
+  const targetError = validateTargets(user, { ...parsed.data, org_id: orgId });
   if (targetError) return c.json({ error: targetError }, 400);
   const credentialError = credentialsError(
     parsed.data.provider,
@@ -559,6 +621,7 @@ routes.post('/', authMiddleware, async (c) => {
   try {
     const account = createChannelAccount({
       id,
+      org_id: orgId,
       owner_user_id: user.id,
       provider: parsed.data.provider,
       name: parsed.data.name,
@@ -588,7 +651,7 @@ routes.post('/', authMiddleware, async (c) => {
       }
     }
     return c.json(
-      { account: publicAccount(getChannelAccountForUser(id, user.id)!) },
+      { account: publicAccount(authorizedAccount(user, id)!) },
       201,
     );
   } catch (error) {
@@ -600,7 +663,7 @@ routes.post('/', authMiddleware, async (c) => {
 
 routes.get('/:id', authMiddleware, (c) => {
   const user = c.get('user') as AuthUser;
-  const account = getChannelAccountForUser(c.req.param('id'), user.id);
+  const account = authorizedAccount(user, c.req.param('id'));
   return account
     ? c.json({ account: publicAccount(account) })
     : c.json({ error: 'Channel account not found' }, 404);
@@ -609,8 +672,9 @@ routes.get('/:id', authMiddleware, (c) => {
 routes.patch('/:id', authMiddleware, async (c) => {
   const user = c.get('user') as AuthUser;
   const id = c.req.param('id');
-  const current = getChannelAccountForUser(id, user.id);
+  const current = authorizedAccount(user, id);
   if (!current) return c.json({ error: 'Channel account not found' }, 404);
+  const ownerId = current.owner_user_id;
   const parsed = ChannelAccountPatchSchema.safeParse(
     await c.req.json().catch(() => ({})),
   );
@@ -620,13 +684,27 @@ routes.patch('/:id', authMiddleware, async (c) => {
       400,
     );
   }
-  const targetError = validateTargets(user, parsed.data);
+  const accountOrgId = getResourceOrgId({ type: 'channel', id });
+  if (
+    parsed.data.is_default === true &&
+    accountOrgId !== null &&
+    !accountOrgId.startsWith('personal:')
+  ) {
+    return c.json(
+      { error: 'Team channel accounts cannot be personal defaults' },
+      400,
+    );
+  }
+  const targetError = validateTargets(user, {
+    ...parsed.data,
+    org_id: accountOrgId ?? undefined,
+  });
   if (targetError) return c.json({ error: targetError }, 400);
   const previousSecret = parsed.data.credentials
     ? loadChannelAccountSecret(current.secret_ref)
     : null;
   const previousAuthStatus = current.auth_status;
-  const previousProviderDefaultId = listChannelAccountsForUser(user.id).find(
+  const previousProviderDefaultId = listChannelAccountsForUser(ownerId).find(
     (candidate) =>
       candidate.provider === current.provider && candidate.is_default,
   )?.id;
@@ -639,14 +717,14 @@ routes.patch('/:id', authMiddleware, async (c) => {
     }
   };
   const restorePreviousMetadata = () => {
-    updateChannelAccount(id, user.id, {
+    updateChannelAccount(id, ownerId, {
       name: current.name,
       enabled: current.enabled,
       is_default: current.is_default,
       default_workspace_jid: current.default_workspace_jid,
     });
     if (previousProviderDefaultId && previousProviderDefaultId !== id) {
-      updateChannelAccount(previousProviderDefaultId, user.id, {
+      updateChannelAccount(previousProviderDefaultId, ownerId, {
         is_default: true,
       });
     }
@@ -668,7 +746,7 @@ routes.patch('/:id', authMiddleware, async (c) => {
     const error = credentialsError(current.provider, mergedSecret, true);
     if (error) return c.json({ error }, 400);
     if (current.provider === 'qq') {
-      const duplicate = qqIdentityConflict(user.id, mergedSecret.appId, id);
+      const duplicate = qqIdentityConflict(ownerId, mergedSecret.appId, id);
       if (duplicate) {
         return c.json(
           {
@@ -683,7 +761,7 @@ routes.patch('/:id', authMiddleware, async (c) => {
   }
   let account: ChannelAccount | undefined;
   try {
-    account = updateChannelAccount(id, user.id, parsed.data);
+    account = updateChannelAccount(id, ownerId, parsed.data);
   } catch (error) {
     restorePreviousSecret();
     const message = error instanceof Error ? error.message : 'Update failed';
@@ -693,7 +771,7 @@ routes.patch('/:id', authMiddleware, async (c) => {
     restorePreviousSecret();
     return c.json({ error: 'Channel account not found' }, 404);
   }
-  const refreshedForReload = getChannelAccountForUser(id, user.id)!;
+  const refreshedForReload = authorizedAccount(user, id)!;
   if (
     account.enabled &&
     (refreshedForReload.auth_status === 'authorized' ||
@@ -707,7 +785,7 @@ routes.patch('/:id', authMiddleware, async (c) => {
       restorePreviousMetadata();
       updateChannelAccountAuthStatus(id, previousAuthStatus);
       await deps.reloadChannelAccount?.(id).catch(() => undefined);
-      syncLegacyUserImFacade(getChannelAccountForUser(id, user.id)!);
+      syncLegacyUserImFacade(authorizedAccount(user, id)!);
       const message = error instanceof Error ? error.message : String(error);
       return c.json({ error: `Channel reload failed: ${message}` }, 502);
     }
@@ -717,7 +795,7 @@ routes.patch('/:id', authMiddleware, async (c) => {
         restorePreviousMetadata();
         updateChannelAccountAuthStatus(id, previousAuthStatus);
         await deps.reloadChannelAccount?.(id);
-        syncLegacyUserImFacade(getChannelAccountForUser(id, user.id)!);
+        syncLegacyUserImFacade(authorizedAccount(user, id)!);
         return c.json({ error: 'Credential validation failed' }, 422);
       }
       if (current.auth_mode !== 'qr_session') {
@@ -731,28 +809,28 @@ routes.patch('/:id', authMiddleware, async (c) => {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       updateChannelAccountStatus(id, 'error', 'Connector cleanup failed');
-      syncLegacyUserImFacade(getChannelAccountForUser(id, user.id)!);
+      syncLegacyUserImFacade(authorizedAccount(user, id)!);
       return c.json(
         {
           error: `Settings were saved, but connector cleanup failed: ${message}`,
           persisted: true,
           retryable: true,
-          account: publicAccount(getChannelAccountForUser(id, user.id)!),
+          account: publicAccount(authorizedAccount(user, id)!),
         },
         502,
       );
     }
     if (account.enabled) updateChannelAccountStatus(id, 'disconnected');
   }
-  syncLegacyUserImFacade(getChannelAccountForUser(id, user.id)!);
+  syncLegacyUserImFacade(authorizedAccount(user, id)!);
   return c.json({
-    account: publicAccount(getChannelAccountForUser(id, user.id)!),
+    account: publicAccount(authorizedAccount(user, id)!),
   });
 });
 
 routes.post('/:id/test', authMiddleware, async (c) => {
   const user = c.get('user') as AuthUser;
-  const account = getChannelAccountForUser(c.req.param('id'), user.id);
+  const account = authorizedAccount(user, c.req.param('id'));
   if (!account) return c.json({ error: 'Channel account not found' }, 404);
   const secret = loadChannelAccountSecret(account.secret_ref);
   if (!secret) return c.json({ error: 'Credentials are missing' }, 409);
@@ -764,7 +842,7 @@ routes.post('/:id/test', authMiddleware, async (c) => {
 
 routes.post('/:id/onboarding', authMiddleware, async (c) => {
   const user = c.get('user') as AuthUser;
-  const account = getChannelAccountForUser(c.req.param('id'), user.id);
+  const account = authorizedAccount(user, c.req.param('id'));
   if (!account) return c.json({ error: 'Channel account not found' }, 404);
   if (account.auth_mode !== 'qr_session') {
     return c.json({ error: 'This provider does not use QR onboarding' }, 409);
@@ -804,7 +882,10 @@ routes.post('/:id/onboarding', authMiddleware, async (c) => {
         updateChannelAccountStatus(account.id, 'disconnected');
       }
     } else {
-      const active = deps.getUserWhatsAppState?.(user.id, account.id);
+      const active = deps.getUserWhatsAppState?.(
+        account.owner_user_id,
+        account.id,
+      );
       // Match OpenClaw's account-scoped active login behavior: a repeated
       // request must reuse the in-flight QR/socket instead of tearing it down.
       // This is especially important while the UI is polling or the user
@@ -834,7 +915,7 @@ routes.post('/:id/onboarding', authMiddleware, async (c) => {
         }
       }
     }
-    const refreshed = getChannelAccountForUser(account.id, user.id)!;
+    const refreshed = authorizedAccount(user, account.id)!;
     return c.json({
       account: publicAccount(refreshed),
       onboarding: onboardingPayload(refreshed),
@@ -849,12 +930,12 @@ routes.post('/:id/onboarding', authMiddleware, async (c) => {
 
 routes.get('/:id/onboarding/status', authMiddleware, async (c) => {
   const user = c.get('user') as AuthUser;
-  let account = getChannelAccountForUser(c.req.param('id'), user.id);
+  let account = authorizedAccount(user, c.req.param('id'));
   if (!account) return c.json({ error: 'Channel account not found' }, 404);
 
   if (!account.enabled) {
     cancelPendingOnboarding(account);
-    account = getChannelAccountForUser(account.id, user.id)!;
+    account = authorizedAccount(user, account.id)!;
     return c.json({
       account: publicAccount(account),
       onboarding: onboardingPayload(account),
@@ -958,7 +1039,10 @@ routes.get('/:id/onboarding/status', authMiddleware, async (c) => {
         }
       }
     } else if (account.provider === 'whatsapp') {
-      const state = deps.getUserWhatsAppState?.(user.id, account.id);
+      const state = deps.getUserWhatsAppState?.(
+        account.owner_user_id,
+        account.id,
+      );
       if (state?.status === 'connected') {
         updateChannelAccountAuthStatus(account.id, 'authorized');
         updateChannelAccountStatus(account.id, 'connected');
@@ -972,7 +1056,7 @@ routes.get('/:id/onboarding/status', authMiddleware, async (c) => {
         updateChannelAccountStatus(account.id, 'disconnected', state.error);
       }
     }
-    account = getChannelAccountForUser(account.id, user.id)!;
+    account = authorizedAccount(user, account.id)!;
     syncLegacyUserImFacade(account);
     return c.json({
       account: publicAccount(account),
@@ -993,7 +1077,7 @@ routes.get('/:id/onboarding/status', authMiddleware, async (c) => {
 
 routes.post('/:id/onboarding/verify', authMiddleware, async (c) => {
   const user = c.get('user') as AuthUser;
-  const account = getChannelAccountForUser(c.req.param('id'), user.id);
+  const account = authorizedAccount(user, c.req.param('id'));
   if (!account) return c.json({ error: 'Channel account not found' }, 404);
   if (account.provider !== 'wechat') {
     return c.json(
@@ -1023,7 +1107,7 @@ routes.post('/:id/onboarding/verify', authMiddleware, async (c) => {
 
 routes.post('/:id/pairing-code', authMiddleware, (c) => {
   const user = c.get('user') as AuthUser;
-  const account = getChannelAccountForUser(c.req.param('id'), user.id);
+  const account = authorizedAccount(user, c.req.param('id'));
   if (!account) return c.json({ error: 'Channel account not found' }, 404);
   if (!channelProviderSupportsPairing(account.provider)) {
     return c.json({ error: 'Pairing is not supported for this provider' }, 409);
@@ -1031,12 +1115,12 @@ routes.post('/:id/pairing-code', authMiddleware, (c) => {
   if (!hasChannelAccountSecret(account.secret_ref)) {
     return c.json({ error: 'Credentials are missing' }, 409);
   }
-  return c.json(generatePairingCode(user.id, account.id));
+  return c.json(generatePairingCode(account.owner_user_id, account.id));
 });
 
 routes.get('/:id/paired-chats', authMiddleware, (c) => {
   const user = c.get('user') as AuthUser;
-  const account = getChannelAccountForUser(c.req.param('id'), user.id);
+  const account = authorizedAccount(user, c.req.param('id'));
   if (!account) return c.json({ error: 'Channel account not found' }, 404);
   if (!channelProviderSupportsPairing(account.provider)) {
     return c.json({ error: 'Pairing is not supported for this provider' }, 409);
@@ -1046,7 +1130,7 @@ routes.get('/:id/paired-chats', authMiddleware, (c) => {
       const parsed = parseChannelAddress(jid);
       return (
         parsed?.provider === account.provider &&
-        group.created_by === user.id &&
+        can(user, { type: 'group', id: jid }, 'workspace.use') &&
         (group.channel_account_id === account.id ||
           isJidForChannelAccount(jid, account.id))
       );
@@ -1061,7 +1145,7 @@ routes.get('/:id/paired-chats', authMiddleware, (c) => {
 
 routes.delete('/:id/paired-chats/:jid', authMiddleware, async (c) => {
   const user = c.get('user') as AuthUser;
-  const account = getChannelAccountForUser(c.req.param('id'), user.id);
+  const account = authorizedAccount(user, c.req.param('id'));
   if (!account) return c.json({ error: 'Channel account not found' }, 404);
   if (!channelProviderSupportsPairing(account.provider)) {
     return c.json({ error: 'Pairing is not supported for this provider' }, 409);
@@ -1073,7 +1157,7 @@ routes.delete('/:id/paired-chats/:jid', authMiddleware, async (c) => {
     return c.json({ error: 'Chat not found' }, 404);
   }
   if (
-    group.created_by !== user.id ||
+    !can(user, { type: 'group', id: jid }, 'workspace.edit') ||
     (group.channel_account_id !== account.id &&
       !isJidForChannelAccount(jid, account.id))
   ) {
@@ -1096,16 +1180,16 @@ routes.delete('/:id/paired-chats/:jid', authMiddleware, async (c) => {
 
 routes.post('/:id/disconnect', authMiddleware, async (c) => {
   const user = c.get('user') as AuthUser;
-  const account = getChannelAccountForUser(c.req.param('id'), user.id);
+  const account = authorizedAccount(user, c.req.param('id'));
   if (!account) return c.json({ error: 'Channel account not found' }, 404);
-  updateChannelAccount(account.id, user.id, { enabled: false });
+  updateChannelAccount(account.id, account.owner_user_id, { enabled: false });
   cancelPendingOnboarding(account);
   try {
     await deps.disconnectChannelAccount?.(account.id);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     updateChannelAccountStatus(account.id, 'error', 'Connector cleanup failed');
-    const disabled = getChannelAccountForUser(account.id, user.id)!;
+    const disabled = authorizedAccount(user, account.id)!;
     syncLegacyUserImFacade(disabled);
     return c.json(
       {
@@ -1118,7 +1202,7 @@ routes.post('/:id/disconnect', authMiddleware, async (c) => {
     );
   }
   updateChannelAccountStatus(account.id, 'disconnected');
-  const refreshed = getChannelAccountForUser(account.id, user.id)!;
+  const refreshed = authorizedAccount(user, account.id)!;
   syncLegacyUserImFacade(refreshed);
   return c.json({
     account: publicAccount(refreshed),
@@ -1128,20 +1212,20 @@ routes.post('/:id/disconnect', authMiddleware, async (c) => {
 
 routes.post('/:id/logout', authMiddleware, async (c) => {
   const user = c.get('user') as AuthUser;
-  const account = getChannelAccountForUser(c.req.param('id'), user.id);
+  const account = authorizedAccount(user, c.req.param('id'));
   if (!account) return c.json({ error: 'Channel account not found' }, 404);
-  updateChannelAccount(account.id, user.id, { enabled: false });
+  updateChannelAccount(account.id, account.owner_user_id, { enabled: false });
   cancelPendingOnboarding(account);
   try {
     if (account.provider === 'whatsapp' && deps.logoutUserWhatsApp) {
-      await deps.logoutUserWhatsApp(user.id, account.id);
+      await deps.logoutUserWhatsApp(account.owner_user_id, account.id);
     } else {
       await deps.disconnectChannelAccount?.(account.id);
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     updateChannelAccountStatus(account.id, 'error', 'Connector logout failed');
-    const disabled = getChannelAccountForUser(account.id, user.id)!;
+    const disabled = authorizedAccount(user, account.id)!;
     syncLegacyUserImFacade(disabled);
     return c.json(
       {
@@ -1157,7 +1241,7 @@ routes.post('/:id/logout', authMiddleware, async (c) => {
   deleteChannelAccountSecret(account.secret_ref);
   updateChannelAccountAuthStatus(account.id, 'revoked');
   updateChannelAccountStatus(account.id, 'disconnected');
-  const refreshed = getChannelAccountForUser(account.id, user.id)!;
+  const refreshed = authorizedAccount(user, account.id)!;
   syncLegacyUserImFacade(refreshed, {});
   return c.json({
     account: publicAccount(refreshed),
@@ -1168,35 +1252,35 @@ routes.post('/:id/logout', authMiddleware, async (c) => {
 routes.post('/:id/toggle', authMiddleware, async (c) => {
   const user = c.get('user') as AuthUser;
   const id = c.req.param('id');
-  const current = getChannelAccountForUser(id, user.id);
+  const current = authorizedAccount(user, id);
   if (!current) return c.json({ error: 'Channel account not found' }, 404);
   const enabled = !current.enabled;
-  updateChannelAccount(id, user.id, { enabled });
+  updateChannelAccount(id, current.owner_user_id, { enabled });
   if (enabled && current.auth_status === 'authorized') {
     updateChannelAccountStatus(id, 'connecting');
     try {
       const connected = await deps.reloadChannelAccount?.(id);
       if (connected === false) {
-        updateChannelAccount(id, user.id, { enabled: false });
+        updateChannelAccount(id, current.owner_user_id, { enabled: false });
         updateChannelAccountStatus(id, 'error', 'Connection failed');
-        syncLegacyUserImFacade(getChannelAccountForUser(id, user.id)!);
+        syncLegacyUserImFacade(authorizedAccount(user, id)!);
         return c.json(
           {
             error: 'Connection failed',
-            account: publicAccount(getChannelAccountForUser(id, user.id)!),
+            account: publicAccount(authorizedAccount(user, id)!),
           },
           422,
         );
       }
     } catch (error) {
-      updateChannelAccount(id, user.id, { enabled: false });
+      updateChannelAccount(id, current.owner_user_id, { enabled: false });
       updateChannelAccountStatus(id, 'error', 'Connection failed');
-      syncLegacyUserImFacade(getChannelAccountForUser(id, user.id)!);
+      syncLegacyUserImFacade(authorizedAccount(user, id)!);
       const message = error instanceof Error ? error.message : String(error);
       return c.json(
         {
           error: `Connection failed: ${message}`,
-          account: publicAccount(getChannelAccountForUser(id, user.id)!),
+          account: publicAccount(authorizedAccount(user, id)!),
         },
         502,
       );
@@ -1208,28 +1292,28 @@ routes.post('/:id/toggle', authMiddleware, async (c) => {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       updateChannelAccountStatus(id, 'error', 'Connector cleanup failed');
-      syncLegacyUserImFacade(getChannelAccountForUser(id, user.id)!);
+      syncLegacyUserImFacade(authorizedAccount(user, id)!);
       return c.json(
         {
           error: `Account state was saved, but connector cleanup failed: ${message}`,
           persisted: true,
           retryable: true,
-          account: publicAccount(getChannelAccountForUser(id, user.id)!),
+          account: publicAccount(authorizedAccount(user, id)!),
         },
         502,
       );
     }
   }
-  syncLegacyUserImFacade(getChannelAccountForUser(id, user.id)!);
+  syncLegacyUserImFacade(authorizedAccount(user, id)!);
   return c.json({
-    account: publicAccount(getChannelAccountForUser(id, user.id)!),
+    account: publicAccount(authorizedAccount(user, id)!),
   });
 });
 
 routes.delete('/:id', authMiddleware, async (c) => {
   const user = c.get('user') as AuthUser;
   const id = c.req.param('id');
-  const account = getChannelAccountForUser(id, user.id);
+  const account = authorizedAccount(user, id);
   if (!account) return c.json({ error: 'Channel account not found' }, 404);
   const bindings = countChannelAccountBindings(id);
   if (bindings > 0) {
@@ -1249,7 +1333,7 @@ routes.delete('/:id', authMiddleware, async (c) => {
   }
   try {
     if (account.provider === 'whatsapp' && deps.logoutUserWhatsApp) {
-      await deps.logoutUserWhatsApp(user.id, account.id);
+      await deps.logoutUserWhatsApp(account.owner_user_id, account.id);
     } else {
       await deps.disconnectChannelAccount?.(id);
     }
@@ -1258,7 +1342,7 @@ routes.delete('/:id', authMiddleware, async (c) => {
     return c.json({ error: `Failed to stop channel account: ${message}` }, 502);
   }
   pendingWeChatQr.delete(id);
-  deleteChannelAccount(id, user.id);
+  deleteChannelAccount(id, account.owner_user_id);
   deleteChannelAccountSecret(account.secret_ref);
   return c.json({ success: true });
 });

@@ -97,11 +97,49 @@ import {
 import { splitLegacyEmbeddedReferenceContent } from './message-prompt.js';
 import {
   createOrgSchema,
+  createOrgStore,
   personalOrgIdSql,
   seedPersonalOrganizations,
 } from './org-store.js';
 
 let db: InstanceType<typeof Database>;
+
+export function getOrgStore() {
+  return createOrgStore(db);
+}
+
+const ORG_RESOURCE_KEYS = {
+  group: ['registered_groups', 'jid'],
+  workspace: ['workspaces', 'jid'],
+  profile: ['agent_profiles', 'id'],
+  channel: ['channel_accounts', 'id'],
+  task: ['scheduled_tasks', 'id'],
+  draft: ['agent_builder_drafts', 'id'],
+} as const;
+
+export type OrgResourceType = keyof typeof ORG_RESOURCE_KEYS;
+
+export function readResourceOrgId(
+  type: OrgResourceType,
+  id: string,
+): string | null {
+  const [table, key] = ORG_RESOURCE_KEYS[type];
+  const row = db
+    .prepare(`SELECT org_id FROM ${table} WHERE ${key} = ?`)
+    .get(id) as { org_id: string | null } | undefined;
+  return row?.org_id ?? null;
+}
+
+export function getOrgMemberImIdentity(accountId: string, senderId: string) {
+  return db
+    .prepare(
+      `SELECT org_id, user_id FROM org_member_im_identities
+     WHERE channel_account_id = ? AND native_sender_id = ?`,
+    )
+    .get(accountId, senderId) as
+    | { org_id: string; user_id: string }
+    | undefined;
+}
 /**
  * Exported so migration tests can assert "an old database reaches head" without
  * restating the number. Hardcoding it meant every schema bump edited a dozen
@@ -151,8 +189,8 @@ function stmts() {
           input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens,
           reasoning_output_tokens,
           cost_usd, provider_estimated_cost_usd, billed_cost_usd,
-          duration_ms, num_turns, source, usage_date, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          duration_ms, num_turns, source, usage_date, created_at, org_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ),
       insertUsageUpsert: db.prepare(
         `INSERT INTO usage_daily_summary (user_id, model, date,
@@ -3735,6 +3773,7 @@ export function getRecordedUsageEventCost(
  */
 export function getUsagePricingBucketTotals(input: {
   userId: string;
+  orgId?: string;
   groupFolder: string;
   source: string;
   model: string;
@@ -3748,6 +3787,7 @@ export function getUsagePricingBucketTotals(input: {
     Math.floor(safeTimestamp.getTime() / (30 * 60 * 1000)) * (30 * 60 * 1000);
   const bucketStart = new Date(bucketStartMs).toISOString();
   const bucketEnd = new Date(bucketStartMs + 30 * 60 * 1000).toISOString();
+  const orgFilter = input.orgId === undefined ? '' : ' AND org_id = ?';
   const row = db
     .prepare(
       `SELECT COALESCE(SUM(input_tokens), 0) AS inputTokens,
@@ -3757,7 +3797,7 @@ export function getUsagePricingBucketTotals(input: {
         COALESCE(SUM(reasoning_output_tokens), 0) AS reasoningTokens
        FROM usage_records
        WHERE user_id = ? AND group_folder = ? AND source = ? AND model = ?
-         AND created_at >= ? AND created_at < ?`,
+         AND created_at >= ? AND created_at < ?${orgFilter}`,
     )
     .get(
       input.userId,
@@ -3766,6 +3806,7 @@ export function getUsagePricingBucketTotals(input: {
       input.model,
       bucketStart,
       bucketEnd,
+      ...(input.orgId === undefined ? [] : [input.orgId]),
     ) as Record<string, number>;
   return {
     bucketStart,
@@ -3780,6 +3821,7 @@ export function getUsagePricingBucketTotals(input: {
 
 export interface UsageEventRecordInput {
   eventId: string;
+  orgId?: string;
   userId: string;
   groupFolder: string;
   agentId?: string | null;
@@ -3844,8 +3886,8 @@ export function recordUsageEventBatch(input: UsageEventRecordInput): {
           input_tokens, output_tokens, cache_read_input_tokens,
           cache_creation_input_tokens, reasoning_output_tokens,
           provider_estimated_cost_usd,
-          billed_cost_usd, duration_ms, num_turns, source, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          billed_cost_usd, duration_ms, num_turns, source, created_at, org_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.eventId,
@@ -3864,6 +3906,7 @@ export function recordUsageEventBatch(input: UsageEventRecordInput): {
         nonNegative(input.numTurns ?? 0),
         source,
         createdAt,
+        input.orgId ?? null,
       );
 
     if (eventInsert.changes === 0) return { inserted: false };
@@ -3893,6 +3936,7 @@ export function recordUsageEventBatch(input: UsageEventRecordInput): {
         source,
         localDate,
         createdAt,
+        input.orgId ?? null,
       );
       stmts().insertUsageUpsert.run(
         input.userId,
@@ -4093,6 +4137,7 @@ export function getUsageModels(): string[] {
 }
 
 export interface UsageQueryFilters {
+  orgId?: string;
   from: string;
   to: string;
   userId?: string;
@@ -4113,6 +4158,10 @@ function buildUsageWhere(filters: UsageQueryFilters): {
     conditions.push(`${column} = ?`);
     params.push(value);
   };
+  if (filters.orgId !== undefined) {
+    conditions.push('r.org_id = ?');
+    params.push(filters.orgId);
+  }
   add('r.user_id', filters.userId);
   add('r.model', filters.model);
   if (filters.agentId === '__main__') {
@@ -4269,16 +4318,24 @@ export function getUsageAnalytics(filters: UsageQueryFilters): {
       column === 'agent_id'
         ? `COALESCE(CAST(r.agent_id AS TEXT), '__main__')`
         : `COALESCE(CAST(r.${column} AS TEXT), 'unassigned')`;
+    const scoped = filters.orgId !== undefined;
+    const workspaceScope = scoped ? ' AND rg.org_id = r.org_id' : '';
+    const profileScope = scoped ? ' AND ap.org_id = r.org_id' : '';
+    const sessionScope = scoped
+      ? ` AND EXISTS (
+      SELECT 1 FROM registered_groups rg WHERE rg.jid = a.chat_jid AND rg.org_id = r.org_id
+    )`
+      : '';
     const nameExpression =
       column === 'agent_id'
         ? `COALESCE(
-            (SELECT a.name FROM agents a WHERE a.id = r.agent_id LIMIT 1),
-            (SELECT ap.name FROM agent_profiles ap WHERE ap.id = r.agent_id LIMIT 1),
+            (SELECT a.name FROM agents a WHERE a.id = r.agent_id${sessionScope} LIMIT 1),
+            (SELECT ap.name FROM agent_profiles ap WHERE ap.id = r.agent_id${profileScope} LIMIT 1),
             CAST(r.agent_id AS TEXT), 'CommerceAgent')`
         : column === 'group_folder'
           ? `COALESCE(
               (SELECT rg.name FROM registered_groups rg
-               WHERE rg.folder = r.group_folder LIMIT 1),
+               WHERE rg.folder = r.group_folder${workspaceScope} LIMIT 1),
               CAST(r.group_folder AS TEXT), 'unassigned')`
           : `COALESCE(CAST(r.${column} AS TEXT), 'unassigned')`;
     const rows = db
@@ -4408,17 +4465,23 @@ export function getUsageRecordsPage(
 /**
  * Get list of users that have usage data.
  */
-export function getUsageUsers(): Array<{ id: string; username: string }> {
+export function getUsageUsers(
+  orgId?: string,
+): Array<{ id: string; username: string }> {
   const rows = db
     .prepare(
       `
     SELECT DISTINCT r.user_id as id, COALESCE(u.username, r.user_id) as username
     FROM usage_records r
     LEFT JOIN users u ON u.id = r.user_id
+    ${orgId === undefined ? '' : 'WHERE r.org_id = ?'}
     ORDER BY u.username
   `,
     )
-    .all() as Array<{ id: string; username: string }>;
+    .all(...(orgId === undefined ? [] : [orgId])) as Array<{
+    id: string;
+    username: string;
+  }>;
   return rows;
 }
 
@@ -4536,12 +4599,12 @@ type CreateTaskInput = Omit<
 > &
   Partial<Pick<ScheduledTask, 'revision' | 'updated_at' | 'deleted_at'>>;
 
-export function createTask(task: CreateTaskInput): void {
+export function createTask(task: CreateTaskInput, orgId?: string): void {
   const updatedAt = task.updated_at ?? task.created_at;
   db.prepare(
     `
-    INSERT INTO scheduled_tasks (id, group_folder, chat_jid, prompt, schedule_type, schedule_value, context_mode, execution_type, script_command, execution_mode, next_run, status, created_at, created_by, notify_channels, revision, updated_at, deleted_at, delivery_route_jid)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO scheduled_tasks (id, group_folder, chat_jid, prompt, schedule_type, schedule_value, context_mode, execution_type, script_command, execution_mode, next_run, status, created_at, created_by, notify_channels, revision, updated_at, deleted_at, delivery_route_jid, org_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `,
   ).run(
     task.id,
@@ -4567,6 +4630,9 @@ export function createTask(task: CreateTaskInput): void {
     // Fall back to chat_jid so a caller that has no concrete route still records
     // an explicit binding rather than leaving execution to re-derive one.
     task.delivery_route_jid ?? task.chat_jid,
+    // A task always belongs to its bound workspace's organization; callers
+    // that only know the chat JID must not create a NULL-org row.
+    orgId ?? (task.chat_jid ? readResourceOrgId('group', task.chat_jid) : null),
   );
 }
 
@@ -4617,21 +4683,31 @@ export function getTasksForGroup(groupFolder: string): ScheduledTask[] {
     .map(mapTaskRow);
 }
 
-export function getAllTasks(): ScheduledTask[] {
+function orgListFilter(orgIds: string[] | undefined): string {
+  return orgIds === undefined
+    ? ''
+    : ' AND org_id IN (SELECT value FROM json_each(?))';
+}
+
+function orgListParams(orgIds: string[] | undefined): string[] {
+  return orgIds === undefined ? [] : [JSON.stringify(orgIds)];
+}
+
+export function getAllTasks(orgIds?: string[]): ScheduledTask[] {
   return db
     .prepare(
-      'SELECT * FROM scheduled_tasks WHERE deleted_at IS NULL ORDER BY created_at DESC',
+      `SELECT * FROM scheduled_tasks WHERE deleted_at IS NULL${orgListFilter(orgIds)} ORDER BY created_at DESC`,
     )
-    .all()
+    .all(...orgListParams(orgIds))
     .map(mapTaskRow);
 }
 
-export function getDeletedTasks(): ScheduledTask[] {
+export function getDeletedTasks(orgIds?: string[]): ScheduledTask[] {
   return db
     .prepare(
-      'SELECT * FROM scheduled_tasks WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC',
+      `SELECT * FROM scheduled_tasks WHERE deleted_at IS NOT NULL${orgListFilter(orgIds)} ORDER BY deleted_at DESC`,
     )
-    .all()
+    .all(...orgListParams(orgIds))
     .map(mapTaskRow);
 }
 
@@ -9247,7 +9323,19 @@ export function listAgentProfilesForUser(userId: string): AgentProfile[] {
   return rows.map(mapAgentProfileRow);
 }
 
+export function listAgentProfilesForOrg(orgId: string): AgentProfile[] {
+  const rows = db
+    .prepare(
+      `SELECT * FROM agent_profiles
+       WHERE org_id = ? AND status = 'active'
+       ORDER BY is_default DESC, updated_at DESC, created_at ASC`,
+    )
+    .all(orgId) as Array<Record<string, unknown>>;
+  return rows.map(mapAgentProfileRow);
+}
+
 export function createAgentProfile(input: {
+  orgId?: string;
   profileId?: string;
   ownerUserId: string;
   name: string;
@@ -9287,8 +9375,8 @@ export function createAgentProfile(input: {
         id, owner_user_id, name,
         identity_prompt, soul_prompt, agents_prompt, tools_prompt, prompt_mode,
         include_claude_preset, avatar_emoji, avatar_color, model_config_id, runtime_policy, identity_hash, version,
-        is_default, status, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 'active', ?, ?)`,
+        is_default, status, created_at, updated_at, org_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, 'active', ?, ?, ?)`,
     ).run(
       id,
       input.ownerUserId,
@@ -9306,6 +9394,7 @@ export function createAgentProfile(input: {
       identityHash,
       now,
       now,
+      input.orgId ?? null,
     );
     syncProfileServiceGrants(id, runtimePolicy);
     insertAgentProfilePromptVersionSnapshot({
@@ -10108,25 +10197,32 @@ function syncWorkspaceFromRegisteredGroup(
   if (!jid.startsWith('web:')) return;
   const now = new Date().toISOString();
   const existing = getWorkspaceRecord(jid);
+  // Before the v72 migration runs, an older schema's workspaces table has no
+  // org_id column yet; the migration backfills these rows afterwards.
+  const hasOrgId = db
+    .prepare("PRAGMA table_info('workspaces')")
+    .all()
+    .some((column: unknown) => (column as { name: string }).name === 'org_id');
+  const orgIdSelect = hasOrgId ? ', org_id' : '';
+  const orgIdValue = hasOrgId ? ', ?' : '';
+  const orgIdUpdate = hasOrgId ? ',\n      org_id = excluded.org_id' : '';
   db.prepare(
     `INSERT INTO workspaces (
-      jid, folder, owner_user_id, name, status, is_home, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, 'active', ?, ?, ?)
+      jid, folder, owner_user_id, name, status, is_home, created_at, updated_at${orgIdSelect}
+    ) VALUES (?, ?, ?, ?, 'active', ?, ?, ?${orgIdValue})
     ON CONFLICT(jid) DO UPDATE SET
       folder = excluded.folder,
       owner_user_id = excluded.owner_user_id,
       name = excluded.name,
       status = 'active',
       is_home = excluded.is_home,
-      updated_at = excluded.updated_at`,
+      updated_at = excluded.updated_at${orgIdUpdate}`,
   ).run(
-    jid,
-    group.folder,
-    group.created_by ?? null,
-    group.name,
+    ...([jid, group.folder, group.created_by ?? null, group.name] as const),
     group.is_home ? 1 : 0,
     existing?.created_at ?? group.added_at ?? now,
     now,
+    ...(hasOrgId ? [readResourceOrgId('group', jid)] : []),
   );
 }
 
@@ -10514,6 +10610,7 @@ function parseChannelAccountRow(row: ChannelAccountRow): ChannelAccount {
 }
 
 export function createChannelAccount(input: {
+  org_id?: string;
   id?: string;
   owner_user_id: string;
   provider: ChannelProvider;
@@ -10530,24 +10627,31 @@ export function createChannelAccount(input: {
   return db.transaction(() => {
     const id = input.id ?? crypto.randomUUID();
     const now = new Date().toISOString();
+    const teamAccount = Boolean(
+      input.org_id && !input.org_id.startsWith('personal:'),
+    );
+    if (teamAccount && (input.is_default || input.is_legacy_default)) {
+      throw new Error('Team channel accounts cannot be personal defaults');
+    }
     const wantsDefault = input.is_default === true;
     const existingCount = db
       .prepare(
-        'SELECT COUNT(*) AS count FROM channel_accounts WHERE owner_user_id = ? AND provider = ?',
+        "SELECT COUNT(*) AS count FROM channel_accounts WHERE owner_user_id = ? AND provider = ? AND (org_id IS NULL OR org_id = 'personal:' || owner_user_id)",
       )
       .get(input.owner_user_id, input.provider) as { count: number };
-    const isDefault = wantsDefault || existingCount.count === 0;
+    const isDefault =
+      !teamAccount && (wantsDefault || existingCount.count === 0);
     if (isDefault) {
       db.prepare(
-        'UPDATE channel_accounts SET is_default = 0, updated_at = ? WHERE owner_user_id = ? AND provider = ?',
+        "UPDATE channel_accounts SET is_default = 0, updated_at = ? WHERE owner_user_id = ? AND provider = ? AND (org_id IS NULL OR org_id = 'personal:' || owner_user_id)",
       ).run(now, input.owner_user_id, input.provider);
     }
     db.prepare(
       `INSERT INTO channel_accounts (
         id, owner_user_id, provider, name, secret_ref, enabled, is_default, is_legacy_default,
         auth_mode, auth_status, transport_status, status, default_agent_profile_id, default_workspace_jid,
-        created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'disconnected', 'disconnected', ?, ?, ?, ?)`,
+        created_at, updated_at, org_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'disconnected', 'disconnected', ?, ?, ?, ?, ?)`,
     ).run(
       id,
       input.owner_user_id,
@@ -10563,6 +10667,7 @@ export function createChannelAccount(input: {
       input.default_workspace_jid ?? null,
       now,
       now,
+      input.org_id ?? null,
     );
     return getChannelAccount(id)!;
   })();
@@ -10593,7 +10698,7 @@ export function getDefaultChannelAccount(
 ): ChannelAccount | undefined {
   const row = db
     .prepare(
-      'SELECT * FROM channel_accounts WHERE owner_user_id = ? AND provider = ? ORDER BY is_default DESC, created_at ASC LIMIT 1',
+      "SELECT * FROM channel_accounts WHERE owner_user_id = ? AND provider = ? AND (org_id IS NULL OR org_id = 'personal:' || owner_user_id) ORDER BY is_default DESC, created_at ASC LIMIT 1",
     )
     .get(ownerUserId, provider) as ChannelAccountRow | undefined;
   return row ? parseChannelAccountRow(row) : undefined;
@@ -10620,6 +10725,15 @@ export function listChannelAccountsForUser(
       'SELECT * FROM channel_accounts WHERE owner_user_id = ? ORDER BY provider, is_default DESC, created_at ASC',
     )
     .all(ownerUserId) as ChannelAccountRow[];
+  return rows.map(parseChannelAccountRow);
+}
+
+export function listChannelAccountsForOrg(orgId: string): ChannelAccount[] {
+  const rows = db
+    .prepare(
+      'SELECT * FROM channel_accounts WHERE org_id = ? ORDER BY provider, is_default DESC, created_at ASC',
+    )
+    .all(orgId) as ChannelAccountRow[];
   return rows.map(parseChannelAccountRow);
 }
 
@@ -10651,9 +10765,13 @@ export function updateChannelAccount(
     const current = getChannelAccountForUser(id, ownerUserId);
     if (!current) return undefined;
     const now = new Date().toISOString();
+    const orgId = readResourceOrgId('channel', id);
+    if (patch.is_default === true && orgId && !orgId.startsWith('personal:')) {
+      return undefined;
+    }
     if (patch.is_default === true) {
       db.prepare(
-        'UPDATE channel_accounts SET is_default = 0, updated_at = ? WHERE owner_user_id = ? AND provider = ? AND id != ?',
+        "UPDATE channel_accounts SET is_default = 0, updated_at = ? WHERE owner_user_id = ? AND provider = ? AND id != ? AND (org_id IS NULL OR org_id = 'personal:' || owner_user_id)",
       ).run(now, ownerUserId, current.provider, id);
     }
     db.prepare(
@@ -10678,7 +10796,7 @@ export function updateChannelAccount(
     if (current.is_default && patch.is_default === false) {
       const replacement = db
         .prepare(
-          'SELECT id FROM channel_accounts WHERE owner_user_id = ? AND provider = ? AND id != ? ORDER BY created_at ASC LIMIT 1',
+          "SELECT id FROM channel_accounts WHERE owner_user_id = ? AND provider = ? AND id != ? AND (org_id IS NULL OR org_id = 'personal:' || owner_user_id) ORDER BY created_at ASC LIMIT 1",
         )
         .get(ownerUserId, current.provider, id) as { id: string } | undefined;
       if (replacement) {
@@ -10750,7 +10868,7 @@ export function deleteChannelAccount(id: string, ownerUserId: string): boolean {
     if (result.changes > 0 && current.is_default) {
       const replacement = db
         .prepare(
-          'SELECT id FROM channel_accounts WHERE owner_user_id = ? AND provider = ? ORDER BY created_at ASC LIMIT 1',
+          "SELECT id FROM channel_accounts WHERE owner_user_id = ? AND provider = ? AND (org_id IS NULL OR org_id = 'personal:' || owner_user_id) ORDER BY created_at ASC LIMIT 1",
         )
         .get(ownerUserId, current.provider) as { id: string } | undefined;
       if (replacement) {
@@ -10763,7 +10881,11 @@ export function deleteChannelAccount(id: string, ownerUserId: string): boolean {
   })();
 }
 
-export function setRegisteredGroup(jid: string, group: RegisteredGroup): void {
+export function setRegisteredGroup(
+  jid: string,
+  group: RegisteredGroup,
+  orgId?: string,
+): void {
   if (group.containerConfigError) {
     throw new Error(
       `Refusing to persist group with invalid container config: ${group.containerConfigError}`,
@@ -10778,9 +10900,45 @@ export function setRegisteredGroup(jid: string, group: RegisteredGroup): void {
 
   db.transaction(() => {
     const existing = getRegisteredGroup(jid);
+    const existingOrgId = existing ? readResourceOrgId('group', jid) : null;
+    if (existingOrgId && orgId && orgId !== existingOrgId) {
+      throw new Error('Cannot change an existing workspace organization');
+    }
+    // A resource created through a path that does not pass an explicit scope
+    // still belongs to its creator's personal organization. Without this,
+    // direct/internal creation would produce a NULL org_id row that no one can
+    // reach once organization ACL is active.
+    const storedOrgId =
+      orgId ??
+      existingOrgId ??
+      (group.created_by
+        ? getOrgStore().getPersonalOrgId(group.created_by)
+        : null);
+    const teamWorkspace = Boolean(
+      storedOrgId && !storedOrgId.startsWith('personal:'),
+    );
+    if (teamWorkspace) {
+      if (
+        group.is_home ||
+        group.executionMode === 'host' ||
+        group.customCwd ||
+        group.initSourcePath ||
+        group.initGitUrl ||
+        (parsedContainerConfig.config?.additionalMounts?.length ?? 0) > 0
+      ) {
+        throw new Error('Team workspaces require managed container execution');
+      }
+      if (
+        existing &&
+        (group.created_by !== existing.created_by ||
+          group.folder !== existing.folder)
+      ) {
+        throw new Error('Cannot change team workspace creator or folder');
+      }
+    }
     db.prepare(
-      `INSERT INTO registered_groups (jid, name, folder, added_at, avatar_url, container_config, execution_mode, custom_cwd, init_source_path, init_git_url, created_by, channel_account_id, is_home, selected_skills, target_agent_id, target_main_jid, reply_policy, require_mention, activation_mode, audience_mode, owner_im_id, owner_claim_source, mcp_mode, selected_mcps, conversation_source, conversation_nav_mode, binding_mode, native_context_type, feishu_chat_mode, feishu_group_message_type, sender_allowlist)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO registered_groups (jid, name, folder, added_at, avatar_url, container_config, execution_mode, custom_cwd, init_source_path, init_git_url, created_by, channel_account_id, is_home, selected_skills, target_agent_id, target_main_jid, reply_policy, require_mention, activation_mode, audience_mode, owner_im_id, owner_claim_source, mcp_mode, selected_mcps, conversation_source, conversation_nav_mode, binding_mode, native_context_type, feishu_chat_mode, feishu_group_message_type, sender_allowlist, org_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(jid) DO UPDATE SET
          name = excluded.name,
          folder = excluded.folder,
@@ -10811,7 +10969,8 @@ export function setRegisteredGroup(jid: string, group: RegisteredGroup): void {
          native_context_type = excluded.native_context_type,
          feishu_chat_mode = excluded.feishu_chat_mode,
          feishu_group_message_type = excluded.feishu_group_message_type,
-         sender_allowlist = excluded.sender_allowlist`,
+         sender_allowlist = excluded.sender_allowlist,
+         org_id = excluded.org_id`,
     ).run(
       jid,
       group.name,
@@ -10848,6 +11007,7 @@ export function setRegisteredGroup(jid: string, group: RegisteredGroup): void {
       group.sender_allowlist != null
         ? JSON.stringify(group.sender_allowlist)
         : null,
+      storedOrgId,
     );
     syncWorkspaceFromRegisteredGroup(jid, group);
     syncChannelMountFromRegisteredGroup(jid, group);
@@ -11102,16 +11262,19 @@ export function forceActiveAdminRuntimesToHost(): AdminHostOnlyMigrationResult {
         FROM registered_groups rg
         JOIN users u ON u.id = rg.created_by
         WHERE u.role = 'admin' AND u.status = 'active'
+          AND (rg.org_id IS NULL OR rg.org_id = 'personal:' || u.id)
       `;
       return forceRuntimesToHostForFolderQuery(adminFolderSql);
     })
     .immediate();
 }
 
-export function getAllRegisteredGroups(): Record<string, RegisteredGroup> {
+export function getAllRegisteredGroups(
+  orgIds?: string[],
+): Record<string, RegisteredGroup> {
   const rows = db
-    .prepare('SELECT * FROM registered_groups')
-    .all() as RegisteredGroupRow[];
+    .prepare(`SELECT * FROM registered_groups WHERE 1${orgListFilter(orgIds)}`)
+    .all(...orgListParams(orgIds)) as RegisteredGroupRow[];
   const result: Record<string, RegisteredGroup> = {};
   for (const row of rows) {
     result[row.jid] = parseGroupRow(row);
@@ -12858,7 +13021,9 @@ export function createInviteCode(invite: InviteCode): void {
 
 export function getInviteCode(code: string): InviteCode | undefined {
   const row = db
-    .prepare('SELECT * FROM invite_codes WHERE code = ?')
+    .prepare(
+      "SELECT * FROM invite_codes WHERE code = ? AND substr(code, 1, 4) <> 'org-'",
+    )
     .get(code) as Record<string, unknown> | undefined;
   if (!row) return undefined;
   const role = parseUserRole(row.role);
@@ -12903,7 +13068,7 @@ export function registerUserWithInvite(input: {
         .prepare(
           `SELECT code, role, permissions, max_uses, expires_at
          FROM invite_codes
-         WHERE code = ?`,
+         WHERE code = ? AND substr(code, 1, 4) <> 'org-'`,
         )
         .get(params.invite_code) as Record<string, unknown> | undefined;
 
@@ -13000,6 +13165,7 @@ export function getAllInviteCodes(): InviteCodeWithCreator[] {
       `SELECT i.*, u.username as creator_username
        FROM invite_codes i
        JOIN users u ON i.created_by = u.id
+       WHERE substr(i.code, 1, 4) <> 'org-'
        ORDER BY i.created_at DESC`,
     )
     .all() as Array<Record<string, unknown>>;
@@ -13024,7 +13190,9 @@ export function getAllInviteCodes(): InviteCodeWithCreator[] {
 }
 
 export function deleteInviteCode(code: string): void {
-  db.prepare('DELETE FROM invite_codes WHERE code = ?').run(code);
+  db.prepare(
+    "DELETE FROM invite_codes WHERE code = ? AND substr(code, 1, 4) <> 'org-'",
+  ).run(code);
 }
 
 // --- Auth Audit Log ---

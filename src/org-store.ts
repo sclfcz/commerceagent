@@ -1,11 +1,14 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 
 import type { Database } from 'better-sqlite3';
 
 const PERSONAL_ORG_PREFIX = 'personal:';
+export const ORG_INVITE_CODE_PREFIX = 'org-';
+const ORG_INVITE_STATE_PREFIX = 'org-invite:';
+const ORG_INVITE_CODE_PATTERN = /^org-[A-Za-z0-9_-]{43}$/;
 
-const USE_PERMISSIONS = ['workspace.use', 'agent.use'];
-const MANAGE_PERMISSIONS = [
+const USE_PERMISSIONS = ['workspace.use', 'agent.use'] as const;
+export const ORG_PERMISSIONS = [
   'org.manage',
   'org.members.manage',
   'org.billing.view',
@@ -20,10 +23,12 @@ const MANAGE_PERMISSIONS = [
   'memory.manage',
   'usage.view',
   ...USE_PERMISSIONS,
-];
+] as const;
+export type OrgPermission = (typeof ORG_PERMISSIONS)[number];
+
 const BUILTIN_ROLES = [
-  ['owner', '店长', MANAGE_PERMISSIONS],
-  ['admin', '租户管理员', MANAGE_PERMISSIONS],
+  ['owner', '店长', ORG_PERMISSIONS],
+  ['admin', '租户管理员', ORG_PERMISSIONS],
   ['operator', '运营', [...USE_PERMISSIONS, 'usage.view']],
   ['support', '客服', USE_PERMISSIONS],
 ] as const;
@@ -72,13 +77,89 @@ const ROLE_COLUMNS =
 const MEMBER_COLUMNS =
   'org_id, user_id, role_id, status, created_at, updated_at';
 
-function mapRole(row: OrgRoleRow): OrgRole {
-  return {
-    ...row,
-    permissions: JSON.parse(row.permissions) as string[],
-    capability_grants: JSON.parse(row.capability_grants) as string[],
-    is_builtin: row.is_builtin === 1,
-  };
+const ACTIVE_MEMBERSHIP = `FROM org_members m
+  JOIN users u ON u.id = m.user_id AND u.status = 'active'
+  JOIN organizations o ON o.id = m.org_id AND o.status = 'active'
+  JOIN org_roles r ON r.org_id = m.org_id AND r.id = m.role_id
+  WHERE m.status = 'active' AND m.user_id = ?
+    AND (o.id NOT GLOB '${PERSONAL_ORG_PREFIX}*'
+      OR (o.id = '${PERSONAL_ORG_PREFIX}' || m.user_id AND o.owner_user_id = m.user_id))
+    AND CASE WHEN o.owner_user_id = m.user_id THEN r.key = 'owner' AND r.is_builtin = 1
+             ELSE r.key <> 'owner' END`;
+
+const INVITE_HOUR_MS = 60 * 60 * 1000;
+
+type OrgInviteMetadata = { orgId: string; roleId: string; roleVersion: number };
+
+function isStringList(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) && value.every((item) => typeof item === 'string')
+  );
+}
+
+function parseRoleGrants(rawPermissions: string, rawGrants: string) {
+  try {
+    const permissions: unknown = JSON.parse(rawPermissions);
+    const capabilityGrants: unknown = JSON.parse(rawGrants);
+    if (isStringList(permissions) && isStringList(capabilityGrants)) {
+      return { permissions, capability_grants: capabilityGrants };
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+function mapRole(row: OrgRoleRow): OrgRole | undefined {
+  const grants = parseRoleGrants(row.permissions, row.capability_grants);
+  return grants && { ...row, ...grants, is_builtin: row.is_builtin === 1 };
+}
+
+export function isPersonalOrganization(id: string): boolean {
+  return id.startsWith(PERSONAL_ORG_PREFIX);
+}
+
+function qualifyColumns(columns: string, alias: string): string {
+  return columns
+    .split(', ')
+    .map((column) => `${alias}.${column}`)
+    .join(', ');
+}
+
+function coversRole(grantor: OrgRole, role: OrgRole): boolean {
+  return (
+    role.permissions.every((permission) =>
+      grantor.permissions.includes(permission),
+    ) &&
+    role.capability_grants.every((grant) =>
+      grantor.capability_grants.includes(grant),
+    )
+  );
+}
+
+function inviteStorageKey(code: string): string {
+  return (
+    ORG_INVITE_CODE_PREFIX + createHash('sha256').update(code).digest('hex')
+  );
+}
+
+function parseInviteMetadata(value: string): OrgInviteMetadata | undefined {
+  try {
+    const metadata: Partial<OrgInviteMetadata> | null = JSON.parse(value);
+    if (
+      metadata &&
+      typeof metadata.orgId === 'string' &&
+      typeof metadata.roleId === 'string' &&
+      typeof metadata.roleVersion === 'number'
+    ) {
+      return {
+        orgId: metadata.orgId,
+        roleId: metadata.roleId,
+        roleVersion: metadata.roleVersion,
+      };
+    }
+  } catch {
+    return undefined;
+  }
 }
 
 /** Resolve only the user's personal organization, not another org they own. */
@@ -238,7 +319,90 @@ export function createOrgStore(database: Database) {
       .get(orgId, userId) as OrgMember | undefined;
   }
 
-  return {
+  function isActiveUser(userId: string): boolean {
+    return (
+      database
+        .prepare("SELECT 1 FROM users WHERE id = ? AND status = 'active'")
+        .get(userId) !== undefined
+    );
+  }
+
+  function getActiveMemberRole(
+    orgId: string,
+    userId: string,
+  ): OrgRole | undefined {
+    const row = database
+      .prepare(
+        `SELECT ${qualifyColumns(ROLE_COLUMNS, 'r')} ${ACTIVE_MEMBERSHIP} AND o.id = ?`,
+      )
+      .get(userId, orgId) as OrgRoleRow | undefined;
+    return row && mapRole(row);
+  }
+
+  function listActiveOrganizations(userId: string): Organization[] {
+    const rows = database
+      .prepare(
+        `SELECT ${qualifyColumns(ORG_COLUMNS, 'o')}, r.permissions, r.capability_grants
+       ${ACTIVE_MEMBERSHIP}
+       ORDER BY (o.id = '${PERSONAL_ORG_PREFIX}' || m.user_id) DESC, o.name, o.id`,
+      )
+      .all(userId) as Array<
+      Organization & Pick<OrgRoleRow, 'permissions' | 'capability_grants'>
+    >;
+    return rows.flatMap(({ permissions, capability_grants, ...org }) =>
+      parseRoleGrants(permissions, capability_grants) ? [org] : [],
+    );
+  }
+
+  function getAuthorizedRole(
+    orgId: string,
+    userId: string,
+    permission: OrgPermission,
+  ): OrgRole | undefined {
+    const role = getActiveMemberRole(orgId, userId);
+    return role?.permissions.includes(permission) ? role : undefined;
+  }
+
+  function getInviteGrantor(
+    orgId: string,
+    actorId: string,
+  ): OrgRole | undefined {
+    if (isPersonalOrganization(orgId)) return;
+    return getAuthorizedRole(orgId, actorId, 'org.members.manage');
+  }
+
+  function getManageableMemberRole(
+    orgId: string,
+    actorId: string,
+    userId: string,
+  ): OrgRole | undefined {
+    const grantor = getInviteGrantor(orgId, actorId);
+    if (!grantor || userId === getOrganization(orgId)?.owner_user_id) return;
+    const member = getOrgMember(orgId, userId);
+    const role = member && getOrgRole(orgId, member.role_id);
+    return role && role.key !== 'owner' && coversRole(grantor, role)
+      ? role
+      : undefined;
+  }
+
+  function getManageableRole(
+    orgId: string,
+    actorId: string,
+    roleId: string,
+  ): OrgRole | undefined {
+    const grantor = getAuthorizedRole(orgId, actorId, 'org.manage');
+    const role = grantor && getOrgRole(orgId, roleId);
+    return grantor && role && coversRole(grantor, role) ? role : undefined;
+  }
+
+  function canTransferOwnership(orgId: string, actorId: string): boolean {
+    return (
+      !isPersonalOrganization(orgId) &&
+      getActiveMemberRole(orgId, actorId)?.key === 'owner'
+    );
+  }
+
+  const store = {
     getPersonalOrgId(userId: string): string | null {
       return (
         database
@@ -280,7 +444,7 @@ export function createOrgStore(database: Database) {
     },
     deleteOrganization(id: string): boolean {
       return (
-        !id.startsWith(PERSONAL_ORG_PREFIX) &&
+        !isPersonalOrganization(id) &&
         database.prepare('DELETE FROM organizations WHERE id = ?').run(id)
           .changes > 0
       );
@@ -292,7 +456,10 @@ export function createOrgStore(database: Database) {
           `SELECT ${ROLE_COLUMNS} FROM org_roles WHERE org_id = ? ORDER BY key`,
         )
         .all(orgId) as OrgRoleRow[];
-      return rows.map(mapRole);
+      return rows.flatMap((row) => {
+        const role = mapRole(row);
+        return role ? [role] : [];
+      });
     },
     createOrgRole(
       orgId: string,
@@ -327,7 +494,7 @@ export function createOrgStore(database: Database) {
         .prepare(
           `UPDATE org_roles SET name = COALESCE(?, name), permissions = COALESCE(?, permissions),
          capability_grants = COALESCE(?, capability_grants), version = version + 1
-         WHERE org_id = ? AND id = ?`,
+         WHERE org_id = ? AND id = ? AND is_builtin = 0`,
         )
         .run(
           patch.name ?? null,
@@ -364,6 +531,7 @@ export function createOrgStore(database: Database) {
       userId: string,
       roleId: string,
     ): OrgMember | undefined {
+      if (isPersonalOrganization(orgId)) return;
       const now = new Date().toISOString();
       const result = database
         .prepare(
@@ -403,6 +571,273 @@ export function createOrgStore(database: Database) {
           )
           .run({ orgId, userId }).changes > 0
       );
+    },
+  };
+
+  return {
+    ...store,
+    isActiveUser,
+    getActiveMemberRole,
+    listActiveOrganizations,
+    getAuthorizedRole,
+    getManageableMemberRole,
+    getManageableRole,
+    canTransferOwnership,
+
+    createTeamOrganization(
+      name: string,
+      actorId: string,
+    ): Organization | undefined {
+      return database
+        .transaction(() => {
+          if (!isActiveUser(actorId)) return;
+          return store.createOrganization(name, actorId);
+        })
+        .immediate();
+    },
+
+    issueOrgInvite(
+      orgId: string,
+      actorId: string,
+      roleId: string,
+      expiresInHours: number,
+    ) {
+      return database
+        .transaction(() => {
+          const grantor = getInviteGrantor(orgId, actorId);
+          const role = grantor && getOrgRole(orgId, roleId);
+          if (
+            !grantor ||
+            !role ||
+            role.key === 'owner' ||
+            !coversRole(grantor, role)
+          )
+            return;
+
+          const code =
+            ORG_INVITE_CODE_PREFIX + randomBytes(32).toString('base64url');
+          const key = inviteStorageKey(code);
+          const now = Date.now();
+          const expiresAt = new Date(
+            now + expiresInHours * INVITE_HOUR_MS,
+          ).toISOString();
+          const invite = database
+            .prepare(
+              `INSERT INTO invite_codes (code, created_by, max_uses, expires_at, created_at)
+           VALUES (?, ?, 1, ?, ?)`,
+            )
+            .run(key, actorId, expiresAt, new Date(now).toISOString());
+          const metadata: OrgInviteMetadata = {
+            orgId,
+            roleId,
+            roleVersion: role.version,
+          };
+          const state = database
+            .prepare('INSERT INTO router_state (key, value) VALUES (?, ?)')
+            .run(ORG_INVITE_STATE_PREFIX + key, JSON.stringify(metadata));
+          if (invite.changes !== 1 || state.changes !== 1)
+            throw new Error('Failed to persist organization invitation');
+          return { code, expires_at: expiresAt };
+        })
+        .immediate();
+    },
+
+    redeemOrgInvite(
+      code: string,
+      userId: string,
+    ): OrgMember | 'already_member' | undefined {
+      if (!ORG_INVITE_CODE_PATTERN.test(code)) return;
+      const key = inviteStorageKey(code);
+      return database
+        .transaction(() => {
+          if (!isActiveUser(userId)) return;
+          const invite = database
+            .prepare(
+              `SELECT i.created_by, i.expires_at, s.value FROM invite_codes i
+           JOIN router_state s ON s.key = ?
+           WHERE i.code = ? AND i.max_uses = 1 AND i.used_count = 0`,
+            )
+            .get(ORG_INVITE_STATE_PREFIX + key, key) as
+            | { created_by: string; expires_at: string | null; value: string }
+            | undefined;
+          if (
+            !invite?.expires_at ||
+            !(Date.parse(invite.expires_at) > Date.now())
+          )
+            return;
+
+          const metadata = parseInviteMetadata(invite.value);
+          if (!metadata) return;
+          const { orgId, roleId, roleVersion } = metadata;
+          const grantor = getInviteGrantor(orgId, invite.created_by);
+          const role = grantor && getOrgRole(orgId, roleId);
+          if (
+            !grantor ||
+            !role ||
+            role.key === 'owner' ||
+            role.version !== roleVersion ||
+            !coversRole(grantor, role)
+          )
+            return;
+          if (getOrgMember(orgId, userId)) return 'already_member';
+
+          const consumed = database
+            .prepare(
+              'UPDATE invite_codes SET used_count = 1 WHERE code = ? AND max_uses = 1 AND used_count = 0',
+            )
+            .run(key);
+          if (consumed.changes !== 1) return;
+          const member = store.addOrgMember(orgId, userId, roleId);
+          if (!member) throw new Error('Failed to add organization member');
+          return member;
+        })
+        .immediate();
+    },
+
+    // TODO(P3): Invalidate affected runners after membership and role changes.
+    updateOrgMemberAsActor(
+      orgId: string,
+      actorId: string,
+      userId: string,
+      patch: { role_id?: string; status?: 'active' | 'inactive' },
+    ): OrgMember | undefined {
+      return database
+        .transaction(() => {
+          if (!getManageableMemberRole(orgId, actorId, userId)) return;
+          if (patch.role_id !== undefined) {
+            const grantor = getInviteGrantor(orgId, actorId);
+            const role = getOrgRole(orgId, patch.role_id);
+            if (
+              !grantor ||
+              !role ||
+              role.key === 'owner' ||
+              !coversRole(grantor, role)
+            )
+              return;
+          }
+          return store.updateOrgMember(orgId, userId, patch);
+        })
+        .immediate();
+    },
+
+    removeOrgMemberAsActor(
+      orgId: string,
+      actorId: string,
+      userId: string,
+    ): boolean {
+      return database
+        .transaction(() => {
+          return (
+            !!getManageableMemberRole(orgId, actorId, userId) &&
+            store.removeOrgMember(orgId, userId)
+          );
+        })
+        .immediate();
+    },
+
+    transferOwnership(
+      orgId: string,
+      actorId: string,
+      userId: string,
+    ): Organization | undefined {
+      return database
+        .transaction(() => {
+          if (actorId === userId || !canTransferOwnership(orgId, actorId))
+            return;
+          if (!getActiveMemberRole(orgId, userId)) return;
+          const timestamp = new Date().toISOString();
+          const members = database
+            .prepare(
+              `UPDATE org_members
+           SET role_id = (SELECT id FROM org_roles WHERE org_id = @orgId AND is_builtin = 1
+             AND key = CASE WHEN user_id = @actorId THEN 'admin' ELSE 'owner' END),
+             updated_at = @timestamp
+           WHERE org_id = @orgId AND user_id IN (@actorId, @userId)`,
+            )
+            .run({ orgId, actorId, userId, timestamp });
+          const organization = database
+            .prepare(
+              `UPDATE organizations SET owner_user_id = ?, updated_at = ? WHERE id = ? AND owner_user_id = ?`,
+            )
+            .run(userId, timestamp, orgId, actorId);
+          if (members.changes !== 2 || organization.changes !== 1)
+            throw new Error('Failed to transfer organization ownership');
+          return getOrganization(orgId);
+        })
+        .immediate();
+    },
+
+    createOrgRoleAsActor(
+      orgId: string,
+      actorId: string,
+      input: { key: string; name: string; permissions: OrgPermission[] },
+    ): OrgRole | 'role_key_exists' | undefined {
+      return database
+        .transaction(() => {
+          const grantor = getAuthorizedRole(orgId, actorId, 'org.manage');
+          if (
+            !grantor ||
+            !input.permissions.every((permission) =>
+              grantor.permissions.includes(permission),
+            )
+          )
+            return;
+          const existing = database
+            .prepare('SELECT 1 FROM org_roles WHERE org_id = ? AND key = ?')
+            .get(orgId, input.key);
+          if (existing) return 'role_key_exists';
+          return store.createOrgRole(orgId, {
+            ...input,
+            capability_grants: [],
+          });
+        })
+        .immediate();
+    },
+
+    updateOrgRoleAsActor(
+      orgId: string,
+      actorId: string,
+      roleId: string,
+      patch: { name?: string; permissions?: OrgPermission[] },
+    ): OrgRole | 'builtin_role' | undefined {
+      return database
+        .transaction(() => {
+          const grantor = getAuthorizedRole(orgId, actorId, 'org.manage');
+          const role = grantor && getOrgRole(orgId, roleId);
+          if (!grantor || !role || !coversRole(grantor, role)) return;
+          if (role.is_builtin) return 'builtin_role';
+          if (
+            patch.permissions?.some(
+              (permission) => !grantor.permissions.includes(permission),
+            )
+          )
+            return;
+          return store.updateOrgRole(orgId, roleId, patch);
+        })
+        .immediate();
+    },
+
+    deleteOrgRoleAsActor(
+      orgId: string,
+      actorId: string,
+      roleId: string,
+    ): 'deleted' | 'builtin_role' | 'role_in_use' | undefined {
+      return database
+        .transaction(() => {
+          const role = getManageableRole(orgId, actorId, roleId);
+          if (!role) return;
+          if (role.is_builtin) return 'builtin_role';
+          if (
+            database
+              .prepare(
+                'SELECT 1 FROM org_members WHERE org_id = ? AND role_id = ? LIMIT 1',
+              )
+              .get(orgId, roleId)
+          )
+            return 'role_in_use';
+          return store.deleteOrgRole(orgId, roleId) ? 'deleted' : undefined;
+        })
+        .immediate();
     },
   };
 }

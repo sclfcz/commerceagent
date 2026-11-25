@@ -4,7 +4,9 @@ import path from 'node:path';
 
 import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
 
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'commerceagent-routes-usage-'));
+const tmp = fs.mkdtempSync(
+  path.join(os.tmpdir(), 'commerceagent-routes-usage-'),
+);
 const store = path.join(tmp, 'db');
 const groups = path.join(tmp, 'groups');
 fs.mkdirSync(store, { recursive: true });
@@ -75,6 +77,33 @@ function seed(eventId: string, userId: string, model: string): void {
 
 beforeAll(() => {
   db.initDatabase();
+  seedOrgTestUsers();
+
+  // Organization ACL resolves permissions from real users and memberships.
+  function seedOrgTestUsers(): void {
+    for (const entry of [
+      { id: 'user-a', role: 'member', status: 'active' },
+      { id: 'user-b', role: 'member', status: 'active' },
+      { id: 'main-user', role: 'member', status: 'active' },
+      { id: 'bulk-user', role: 'member', status: 'active' },
+      { id: 'formula-user', role: 'member', status: 'active' },
+    ] as const) {
+      try {
+        db.createUser({
+          id: entry.id,
+          username: entry.id,
+          password_hash: 'hash',
+          display_name: entry.id,
+          role: entry.role,
+          status: entry.status,
+          created_at: '2026-01-01T00:00:00.000Z',
+          updated_at: '2026-01-01T00:00:00.000Z',
+        } as Parameters<typeof db.createUser>[0]);
+      } catch {
+        /* already present */
+      }
+    }
+  }
   seed('event-user-a', 'user-a', 'private-model-a');
   seed('event-user-b', 'user-b', 'private-model-b');
   db.recordUsageEventBatch({

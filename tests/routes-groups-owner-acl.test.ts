@@ -99,6 +99,30 @@ beforeAll(async () => {
   fs.mkdirSync(path.join(tmpDataDir, 'db'), { recursive: true });
   fs.mkdirSync(path.join(tmpDataDir, 'groups'), { recursive: true });
   db.initDatabase();
+  seedOrgTestUsers();
+
+  // Organization ACL resolves permissions from real users and memberships.
+  function seedOrgTestUsers(): void {
+    for (const entry of [
+      { id: 'alice', role: 'member', status: 'active' },
+      { id: 'zadmin', role: 'admin', status: 'active' },
+    ] as const) {
+      try {
+        db.createUser({
+          id: entry.id,
+          username: entry.id,
+          password_hash: 'hash',
+          display_name: entry.id,
+          role: entry.role,
+          status: entry.status,
+          created_at: '2026-01-01T00:00:00.000Z',
+          updated_at: '2026-01-01T00:00:00.000Z',
+        } as Parameters<typeof db.createUser>[0]);
+      } catch {
+        /* already present */
+      }
+    }
+  }
   // Routes guard on getWebDeps(); they only touch getRegisteredGroups().
   // Back the stub with a single persistent object (not a fresh {} per call) so
   // reset-owner's persistGroupUpdate cache-sync writes to a stable map, matching
@@ -1331,5 +1355,128 @@ describe('POST / workspace Agent membership publication lock', () => {
         (group) => group.name === 'Archived Target Workspace',
       ),
     ).toBe(false);
+  });
+});
+
+describe('team organization channel-manage gates', () => {
+  const TEAM_WS = 'web:team-acl-workspace';
+  const TEAM_IM = 'telegram:team-acl-im';
+  const TEAM_ACCOUNT = 'team-acl-account';
+  let teamOrgId: string;
+
+  beforeAll(() => {
+    for (const id of ['teamlead', 'teamadmin']) {
+      try {
+        db.createUser({
+          id,
+          username: id,
+          password_hash: 'hash',
+          display_name: id,
+          role: id === 'teamadmin' ? 'admin' : 'member',
+          status: 'active',
+          created_at: '2026-01-01T00:00:00.000Z',
+          updated_at: '2026-01-01T00:00:00.000Z',
+        } as Parameters<typeof db.createUser>[0]);
+      } catch {
+        /* already present */
+      }
+    }
+
+    const orgs = db.getOrgStore();
+    const created = orgs.createTeamOrganization('ACL Team', 'teamlead');
+    if (!created) throw new Error('team organization not created');
+    teamOrgId = created.id;
+    const roles = orgs.listOrgRoles(teamOrgId);
+    orgs.addOrgMember(
+      teamOrgId,
+      OWNER_ID,
+      roles.find((role) => role.key === 'operator')!.id,
+    );
+
+    db.setRegisteredGroup(
+      TEAM_WS,
+      {
+        name: 'Team ACL Workspace',
+        folder: 'team-acl-workspace',
+        added_at: new Date().toISOString(),
+        executionMode: 'container',
+        created_by: 'teamlead',
+        is_home: false,
+      } as any,
+      teamOrgId,
+    );
+    db.createChannelAccount({
+      id: TEAM_ACCOUNT,
+      org_id: teamOrgId,
+      owner_user_id: 'teamlead',
+      provider: 'telegram',
+      name: 'Team ACL Bot',
+      secret_ref: 'team-acl-secret',
+    });
+    db.setRegisteredGroup(
+      TEAM_IM,
+      {
+        name: 'Team ACL IM',
+        folder: 'team-acl-im',
+        added_at: new Date().toISOString(),
+        executionMode: 'container',
+        created_by: 'teamlead',
+        is_home: false,
+        channel_account_id: TEAM_ACCOUNT,
+        target_main_jid: TEAM_WS,
+        binding_mode: 'single_context',
+        owner_im_id: 'ou_teamlead',
+        activation_mode: 'owner_mentioned',
+      } as any,
+      teamOrgId,
+    );
+  });
+
+  test('team channel manager resets the owner without a platform role', async () => {
+    asUser('teamlead', 'member');
+    const res = await groupRoutes.request(
+      `/${encodeURIComponent(TEAM_IM)}/reset-owner`,
+      { method: 'POST' },
+    );
+    expect(res.status).toBe(200);
+    expect(db.getRegisteredGroup(TEAM_IM)?.owner_im_id).toBeUndefined();
+  });
+
+  test('platform admin outside the team cannot reset another tenant owner', async () => {
+    asUser('teamadmin', 'admin');
+    const res = await groupRoutes.request(
+      `/${encodeURIComponent(TEAM_IM)}/reset-owner`,
+      { method: 'POST' },
+    );
+    expect(res.status).toBe(404);
+  });
+
+  test('team member without channel.manage cannot reset the owner', async () => {
+    asUser(OWNER_ID, 'member');
+    const res = await groupRoutes.request(
+      `/${encodeURIComponent(TEAM_IM)}/reset-owner`,
+      { method: 'POST' },
+    );
+    expect(res.status).toBe(404);
+  });
+
+  test('unbinding a mounted channel requires channel.manage, not just workspace.delete', async () => {
+    const orgs = db.getOrgStore();
+    const deleter = orgs.createOrgRole(teamOrgId, {
+      key: 'deleter',
+      name: 'Deleter',
+      permissions: ['workspace.use', 'workspace.edit', 'workspace.delete'],
+      capability_grants: [],
+    })!;
+    orgs.updateOrgMember(teamOrgId, OWNER_ID, { role_id: deleter.id });
+
+    asUser(OWNER_ID, 'member');
+    const res = await groupRoutes.request(
+      `/${encodeURIComponent(TEAM_WS)}?unbind_channels=true`,
+      { method: 'DELETE' },
+    );
+    expect(res.status).toBe(404);
+    expect(db.getRegisteredGroup(TEAM_WS)).toBeDefined();
+    expect(db.getRegisteredGroup(TEAM_IM)?.target_main_jid).toBe(TEAM_WS);
   });
 });
