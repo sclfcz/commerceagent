@@ -201,6 +201,25 @@ describe('AgentProfile DB model', () => {
       identityPrompt: '以研究员身份回答。',
       includeClaudePreset: false,
     });
+    const probe = new Database(path.join(tmpStoreDir, 'messages.db'), {
+      readonly: true,
+    });
+    try {
+      expect(
+        probe
+          .prepare(
+            'SELECT org_id, run_as, service_grants FROM agent_profiles WHERE id = ?',
+          )
+          .get(profile.id),
+      ).toEqual({
+        org_id: 'personal:agent-profile-user-b',
+        run_as: 'service',
+        service_grants: '["mcp:*","skill:*"]',
+      });
+      expect(profile).not.toHaveProperty('org_id');
+    } finally {
+      probe.close();
+    }
     const folder = 'agent-profile-workspace-b';
     setRegisteredGroup('web:agent-profile-workspace-b', {
       name: 'Workspace B',

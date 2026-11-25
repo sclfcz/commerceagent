@@ -72,6 +72,7 @@ import { getDefaultPermissions, normalizePermissions } from './permissions.js';
 import { channelConversationJid } from './channel-address.js';
 import { getChannelFromJid } from './channel-prefixes.js';
 import { parseAudienceMode } from './im-audience-policy.js';
+import { parseManagedMcpReference } from './mcp-utils.js';
 import { parseContainerConfig } from './mount-security.js';
 import {
   includeClaudePresetForMode,
@@ -94,6 +95,11 @@ import {
   reconcileLegacyOwnerProfileMemory,
 } from './owner-profile-store.js';
 import { splitLegacyEmbeddedReferenceContent } from './message-prompt.js';
+import {
+  createOrgSchema,
+  personalOrgIdSql,
+  seedPersonalOrganizations,
+} from './org-store.js';
 
 let db: InstanceType<typeof Database>;
 /**
@@ -101,7 +107,7 @@ let db: InstanceType<typeof Database>;
  * restating the number. Hardcoding it meant every schema bump edited a dozen
  * unrelated test files, which is churn that hides real assertion changes.
  */
-export const CURRENT_SCHEMA_VERSION = 71;
+export const CURRENT_SCHEMA_VERSION = 72;
 
 export function isDatabaseInitialized(): boolean {
   return Boolean(db?.open);
@@ -2497,9 +2503,163 @@ export function initDatabase(): void {
     }
   }
 
-  db.prepare(
-    'INSERT OR REPLACE INTO router_state (key, value) VALUES (?, ?)',
-  ).run('schema_version', String(CURRENT_SCHEMA_VERSION));
+  if (Number(rawSchemaVersionBeforeInit ?? 0) < 72) {
+    try {
+      migratePersonalOrganizations();
+    } catch (error) {
+      closeDatabase();
+      throw error;
+    }
+  }
+}
+
+const ORG_RESOURCE_OWNERS = [
+  ['registered_groups', 'created_by'],
+  ['workspaces', 'owner_user_id'],
+  ['agent_profiles', 'owner_user_id'],
+  ['channel_accounts', 'owner_user_id'],
+  ['scheduled_tasks', 'created_by'],
+  ['agent_builder_drafts', 'owner_user_id'],
+  ['user_balances', 'user_id'],
+  ['balance_transactions', 'user_id'],
+  ['user_subscriptions', 'user_id'],
+  ['redeem_code_usage', 'user_id'],
+  ['billing_audit_log', 'user_id'],
+  ['daily_usage', 'user_id'],
+  ['monthly_usage', 'user_id'],
+  ['usage_events', 'user_id'],
+  ['usage_records', 'user_id'],
+  ['usage_daily_summary', 'user_id'],
+] as const;
+
+type OrgResourceTable = (typeof ORG_RESOURCE_OWNERS)[number][0];
+
+function resourceOrgIdSql(
+  table: OrgResourceTable,
+  ownerColumn: string,
+  row: 'resource' | 'NEW',
+): string {
+  const owner = `${row}.${ownerColumn}`;
+  if (table === 'registered_groups') {
+    // Match canAccessGroup: only ownerless, non-home IM rows can fall back,
+    // and the first home sibling by legacy row order wins, even if its owner
+    // no longer exists. Never replace a nonempty explicit owner.
+    return personalOrgIdSql(`CASE
+      WHEN NULLIF(${owner}, '') IS NULL
+        AND ${row}.is_home IS NOT 1 AND substr(${row}.jid, 1, 4) <> 'web:'
+      THEN (SELECT home.created_by FROM registered_groups home
+            WHERE home.folder = ${row}.folder AND home.jid <> ${row}.jid
+              AND home.is_home = 1 AND NULLIF(home.created_by, '') IS NOT NULL
+            ORDER BY home.rowid LIMIT 1)
+      ELSE ${owner} END`);
+  }
+  const sourceColumn =
+    table === 'workspaces'
+      ? 'jid'
+      : table === 'scheduled_tasks'
+        ? 'chat_jid'
+        : table === 'agent_builder_drafts'
+          ? 'source_chat_jid'
+          : null;
+  if (sourceColumn) {
+    return `CASE WHEN NULLIF(${owner}, '') IS NULL
+      THEN (SELECT org_id FROM registered_groups WHERE jid = ${row}.${sourceColumn})
+      ELSE ${personalOrgIdSql(owner)} END`;
+  }
+  return personalOrgIdSql(owner);
+}
+
+function installOrgResourceDualWrite(
+  table: OrgResourceTable,
+  ownerColumn: string,
+): void {
+  const orgId = resourceOrgIdSql(table, ownerColumn, 'NEW');
+  // Several billing tables have independent, legacy INSERT/UPSERT paths. Keep
+  // the shadow column in the same SQLite write as the original owner, without
+  // touching user-scoped conflict keys or changing what a caller reads back.
+  db.exec(`
+    CREATE TRIGGER IF NOT EXISTS trg_${table}_org_insert
+    AFTER INSERT ON ${table} WHEN NEW.org_id IS NULL
+    BEGIN
+      UPDATE ${table} SET org_id = ${orgId} WHERE rowid = NEW.rowid;
+    END;
+  `);
+  if (table === 'registered_groups' || table === 'workspaces') {
+    const fields =
+      table === 'registered_groups'
+        ? [ownerColumn, 'is_home', 'folder']
+        : [ownerColumn];
+    db.exec(`
+      CREATE TRIGGER IF NOT EXISTS trg_${table}_org_owner_update
+      AFTER UPDATE OF ${fields.join(', ')} ON ${table}
+      WHEN NEW.org_id IS OLD.org_id
+        AND (${fields.map((field) => `NEW.${field} IS NOT OLD.${field}`).join(' OR ')})
+      BEGIN
+        UPDATE ${table} SET org_id = ${orgId} WHERE rowid = NEW.rowid;
+      END;
+    `);
+  }
+}
+
+function migratePersonalOrganizations(): void {
+  const unresolved = db
+    .transaction(() => {
+      // v71 -> v72: preserve legacy ownership and billing keys; add a shadow org dimension.
+      createOrgSchema(db);
+      ensureColumn(
+        'agent_profiles',
+        'run_as',
+        "TEXT NOT NULL DEFAULT 'service' CHECK (run_as IN ('service', 'member'))",
+      );
+      ensureColumn(
+        'agent_profiles',
+        'service_grants',
+        "TEXT NOT NULL DEFAULT '[]'",
+      );
+      seedPersonalOrganizations(db);
+      const counts: Record<string, number> = {};
+      for (const [table, ownerColumn] of ORG_RESOURCE_OWNERS) {
+        ensureColumn(table, 'org_id', 'TEXT REFERENCES organizations(id)');
+        db.exec(`UPDATE ${table} AS resource
+        SET org_id = ${resourceOrgIdSql(table, ownerColumn, 'resource')}
+        WHERE org_id IS NULL`);
+        db.exec(
+          `CREATE INDEX IF NOT EXISTS idx_${table}_org_id ON ${table}(org_id)`,
+        );
+        installOrgResourceDualWrite(table, ownerColumn);
+        const { count } = db
+          .prepare(
+            `SELECT COUNT(*) AS count FROM ${table} WHERE org_id IS NULL`,
+          )
+          .get() as { count: number };
+        if (count > 0) counts[table] = count;
+      }
+      const profiles = db
+        .prepare('SELECT id, runtime_policy FROM agent_profiles')
+        .all() as Array<{ id: string; runtime_policy: unknown }>;
+      const updateGrants = db.prepare(
+        'UPDATE agent_profiles SET service_grants = ? WHERE id = ?',
+      );
+      for (const profile of profiles) {
+        updateGrants.run(
+          serializeProfileServiceGrants(
+            parseAgentProfileRuntimePolicy(profile.runtime_policy),
+          ),
+          profile.id,
+        );
+      }
+      db.prepare(
+        'INSERT OR REPLACE INTO router_state (key, value) VALUES (?, ?)',
+      ).run('schema_version', String(CURRENT_SCHEMA_VERSION));
+      return counts;
+    })
+    .immediate();
+  if (Object.keys(unresolved).length > 0) {
+    logger.warn(
+      { unresolved },
+      'Leaving rows without a resolvable personal organization unassigned',
+    );
+  }
 }
 
 /**
@@ -4412,7 +4572,9 @@ export function createTask(task: CreateTaskInput): void {
 
 /** Parse notify_channels from JSON string stored in DB and normalize new fields */
 function mapTaskRow(row: unknown): ScheduledTask {
-  const r = row as any;
+  const { org_id: _orgId, ...r } = row as ScheduledTask & {
+    org_id?: string | null;
+  };
   if (typeof r.notify_channels === 'string') {
     try {
       r.notify_channels = JSON.parse(r.notify_channels);
@@ -8485,6 +8647,43 @@ function parseAgentProfileRuntimePolicy(
   return normalizeAgentProfileRuntimePolicy();
 }
 
+function serializeProfileServiceGrants(
+  policy: AgentProfileRuntimePolicy,
+): string {
+  const refs = new Set<string>();
+  const selections = [
+    ['skill', policy.skills],
+    ['host_skill', policy.skills.host],
+    ['mcp', policy.mcp],
+  ] as const;
+  for (const [kind, selection] of selections) {
+    if (selection?.mode === 'inherit') refs.add(`${kind}:*`);
+    if (selection?.mode !== 'custom') continue;
+    for (const reference of selection.ids) {
+      if (kind === 'mcp') {
+        const { scope, id } = parseManagedMcpReference(reference);
+        refs.add(`mcp:${scope}:${id}`);
+      } else {
+        refs.add(`${kind}:${reference}`);
+      }
+    }
+  }
+  if (!policy.skills.host && policy.context.source === 'host_claude') {
+    refs.add('host_skill:*');
+  }
+  return JSON.stringify([...refs].sort());
+}
+
+function syncProfileServiceGrants(
+  id: string,
+  policy: AgentProfileRuntimePolicy,
+): void {
+  db.prepare('UPDATE agent_profiles SET service_grants = ? WHERE id = ?').run(
+    serializeProfileServiceGrants(policy),
+    id,
+  );
+}
+
 export function computeAgentProfileIdentityHash(
   identityPrompt: string,
   includeClaudePreset?: boolean,
@@ -9019,6 +9218,10 @@ export function getOrCreateDefaultAgentProfile(userId: string): AgentProfile {
       now,
       now,
     );
+    // Older schemas seed defaults before the v72 migration snapshots the policy.
+    if (hasColumn('agent_profiles', 'service_grants')) {
+      syncProfileServiceGrants(id, runtimePolicy);
+    }
     insertAgentProfilePromptVersionSnapshot({
       profileId: id,
       version: 1,
@@ -9104,6 +9307,7 @@ export function createAgentProfile(input: {
       now,
       now,
     );
+    syncProfileServiceGrants(id, runtimePolicy);
     insertAgentProfilePromptVersionSnapshot({
       profileId: id,
       version: 1,
@@ -9214,6 +9418,9 @@ export function updateAgentProfile(
       profileId,
       ownerUserId,
     );
+    if (updates.runtimePolicy !== undefined) {
+      syncProfileServiceGrants(profileId, nextRuntimePolicy);
+    }
     // Configuration versions also advance for name, capability-policy and
     // model binding changes.
     // Prompt history, however, is a history of the four prompt sections and
@@ -12197,32 +12404,35 @@ function initializeBillingForUser(
 }
 
 export function createUser(user: CreateUserInput): void {
-  const permissions = normalizePermissions(
-    user.permissions ?? getDefaultPermissions(user.role),
-  );
-  db.prepare(
-    `INSERT INTO users (
-      id, username, password_hash, display_name, role, status, permissions, must_change_password,
-      disable_reason, notes, created_at, updated_at, last_login_at, deleted_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
-    user.id,
-    user.username,
-    user.password_hash,
-    user.display_name,
-    user.role,
-    user.status,
-    JSON.stringify(permissions),
-    user.must_change_password ? 1 : 0,
-    user.disable_reason ?? null,
-    user.notes ?? null,
-    user.created_at,
-    user.updated_at,
-    user.last_login_at ?? null,
-    user.deleted_at ?? null,
-  );
-  initializeBillingForUser(user.id, user.role, user.created_at);
-  getOrCreateDefaultAgentProfile(user.id);
+  db.transaction(() => {
+    const permissions = normalizePermissions(
+      user.permissions ?? getDefaultPermissions(user.role),
+    );
+    db.prepare(
+      `INSERT INTO users (
+        id, username, password_hash, display_name, role, status, permissions, must_change_password,
+        disable_reason, notes, created_at, updated_at, last_login_at, deleted_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      user.id,
+      user.username,
+      user.password_hash,
+      user.display_name,
+      user.role,
+      user.status,
+      JSON.stringify(permissions),
+      user.must_change_password ? 1 : 0,
+      user.disable_reason ?? null,
+      user.notes ?? null,
+      user.created_at,
+      user.updated_at,
+      user.last_login_at ?? null,
+      user.deleted_at ?? null,
+    );
+    seedPersonalOrganizations(db, user.id);
+    initializeBillingForUser(user.id, user.role, user.created_at);
+    getOrCreateDefaultAgentProfile(user.id);
+  })();
 }
 
 export type CreateInitialAdminResult =
@@ -12731,29 +12941,12 @@ export function registerUserWithInvite(input: {
       }
 
       const permissions = normalizePermissions(invitePermissions);
-      db.prepare(
-        `INSERT INTO users (
-        id, username, password_hash, display_name, role, status, permissions, must_change_password,
-        disable_reason, notes, created_at, updated_at, last_login_at, deleted_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(
-        params.id,
-        params.username,
-        params.password_hash,
-        params.display_name,
-        inviteRole,
-        'active',
-        JSON.stringify(permissions),
-        0,
-        null,
-        null,
-        params.created_at,
-        params.updated_at,
-        null,
-        null,
-      );
-      initializeBillingForUser(params.id, inviteRole, params.created_at);
-      getOrCreateDefaultAgentProfile(params.id);
+      createUser({
+        ...params,
+        role: inviteRole,
+        status: 'active',
+        permissions,
+      });
 
       return { ok: true, role: inviteRole, permissions };
     },
@@ -12788,29 +12981,7 @@ export function registerUserWithoutInvite(input: {
   const permissions: Permission[] = [];
 
   try {
-    db.prepare(
-      `INSERT INTO users (
-        id, username, password_hash, display_name, role, status, permissions, must_change_password,
-        disable_reason, notes, created_at, updated_at, last_login_at, deleted_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      input.id,
-      input.username,
-      input.password_hash,
-      input.display_name,
-      role,
-      'active',
-      JSON.stringify(permissions),
-      0,
-      null,
-      null,
-      input.created_at,
-      input.updated_at,
-      null,
-      null,
-    );
-    initializeBillingForUser(input.id, role, input.created_at);
-    getOrCreateDefaultAgentProfile(input.id);
+    createUser({ ...input, role, status: 'active', permissions });
     return { ok: true, role, permissions };
   } catch (err) {
     if (

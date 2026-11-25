@@ -226,6 +226,19 @@ describe('v51 usage event accounting', () => {
     expect(monthly.total_input_tokens).toBe(150);
     expect(monthly.total_output_tokens).toBe(5);
     expect(monthly.message_count).toBe(1);
+    for (const table of [
+      'usage_events',
+      'usage_records',
+      'usage_daily_summary',
+      'daily_usage',
+      'monthly_usage',
+    ]) {
+      expect(
+        probe
+          .prepare(`SELECT DISTINCT org_id FROM ${table} WHERE user_id = ?`)
+          .all(input.userId),
+      ).toEqual([{ org_id: `personal:${input.userId}` }]);
+    }
   });
 
   test('counts sub-cent tokens while applying Kaboo bucket rounding', () => {

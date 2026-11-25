@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import Database from 'better-sqlite3';
 import {
   afterAll,
   afterEach,
@@ -217,6 +218,57 @@ afterAll(() => {
 });
 
 describe('tasks route ownership and cleanup contract', () => {
+  test('writes the creating user’s personal org alongside the task creator', async () => {
+    const id = 'task-org-owner';
+    const now = new Date().toISOString();
+    db.createUser({
+      id,
+      username: id,
+      password_hash: 'hash',
+      display_name: id,
+      role: 'member',
+      status: 'active',
+      created_at: now,
+      updated_at: now,
+    });
+    const jid = 'web:task-org-workspace';
+    db.setRegisteredGroup(jid, {
+      name: 'Task org workspace',
+      folder: 'task-org-workspace',
+      created_by: id,
+      added_at: now,
+    });
+    asUser(id);
+    const response = await tasksRoutes.request('/', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        group_folder: 'task-org-workspace',
+        chat_jid: jid,
+        prompt: 'Run daily',
+        schedule_type: 'cron',
+        schedule_value: '0 9 * * *',
+      }),
+    });
+    expect(response.status).toBe(200);
+    const { taskId } = await response.json();
+    const probe = new Database(path.join(tmpStoreDir, 'messages.db'), {
+      readonly: true,
+    });
+    try {
+      expect(
+        probe
+          .prepare(
+            'SELECT org_id, created_by FROM scheduled_tasks WHERE id = ?',
+          )
+          .get(taskId),
+      ).toEqual({ org_id: `personal:${id}`, created_by: id });
+      expect(db.getTaskById(taskId)).not.toHaveProperty('org_id');
+    } finally {
+      probe.close();
+    }
+  });
+
   test('admin host-only mode rejects explicit Docker task creation', async () => {
     runtimeConfig.saveSystemSettings({ adminHostOnlyMode: true });
     asUser(OWNER_ID, 'admin');
