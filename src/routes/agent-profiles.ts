@@ -224,6 +224,9 @@ agentProfileRoutes.get('/', authMiddleware, (c) => {
             avatar_emoji: profile.avatar_emoji,
             avatar_color: profile.avatar_color,
             avatar_url: profile.avatar_url,
+            // Session-level switching needs the run identity even without
+            // `agent.edit`; prompts and policy stay editor-only.
+            run_as: profile.run_as,
             version: profile.version,
             is_default: profile.is_default,
             status: profile.status,

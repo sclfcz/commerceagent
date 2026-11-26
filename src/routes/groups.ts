@@ -19,7 +19,12 @@ import type {
   InteractionMode,
 } from '../types.js';
 import { checkGroupLimit } from '../billing.js';
-import { can, getResourceOrgId, isPersonalOrgId } from '../org-acl.js';
+import {
+  can,
+  getOrgIdForRequest,
+  getResourceOrgId,
+  isPersonalOrgId,
+} from '../org-acl.js';
 import { DATA_DIR, GROUPS_DIR, isDockerAvailable } from '../config.js';
 import {
   isHostExecutionGroup,
@@ -339,7 +344,10 @@ interface GroupPayloadItem {
   agent_profile_avatar_url?: string | null;
 }
 
-function buildGroupsPayload(user: AuthUser): Record<string, GroupPayloadItem> {
+function buildGroupsPayload(
+  user: AuthUser,
+  options: { orgId?: string | null } = {},
+): Record<string, GroupPayloadItem> {
   const groups = getAllRegisteredGroups();
   const chats = new Map(getAllChats().map((chat) => [chat.jid, chat]));
   const isAdmin = hasHostExecutionPermission(user);
@@ -373,6 +381,14 @@ function buildGroupsPayload(user: AuthUser): Record<string, GroupPayloadItem> {
     // Workspaces are private to their creator. IM rows without created_by use
     // the legacy sibling-home fallback inside canAccessGroup.
     if (!canAccessGroup({ id: user.id, role: user.role }, { ...group, jid }))
+      continue;
+
+    // The organization switcher scopes the workspace list to the selected
+    // organization; without `?orgId` every accessible workspace stays visible.
+    if (
+      options.orgId &&
+      getResourceOrgId({ type: 'group', id: jid }) !== options.orgId
+    )
       continue;
 
     visibleEntries.push([jid, group]);
@@ -560,7 +576,14 @@ function toPublicContainerEnvForUser(
 // GET /api/groups - 获取群组列表
 groupRoutes.get('/', authMiddleware, (c) => {
   const user = c.get('user') as AuthUser;
-  const groups = buildGroupsPayload(user);
+  const requestedOrgId = c.req.query('orgId') || undefined;
+  const orgId = requestedOrgId
+    ? getOrgIdForRequest(user, requestedOrgId, 'workspace.use')
+    : null;
+  // A stale selection after losing membership must not silently show another
+  // organization's workspaces; the client resets to its personal organization.
+  if (requestedOrgId && !orgId) return c.json({ error: 'Not found' }, 404);
+  const groups = buildGroupsPayload(user, { orgId });
   return c.json({
     groups,
     admin_host_only_mode:

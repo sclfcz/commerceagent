@@ -68,6 +68,22 @@ export interface OrgMember {
   updated_at: string;
 }
 
+/**
+ * Member row joined with the account and role the management page displays.
+ * The raw `org_members` row only carries ids; resolving names here keeps the
+ * roster in one query instead of one lookup per member.
+ */
+export interface OrgMemberDetail extends OrgMember {
+  username: string;
+  display_name: string;
+  avatar_emoji: string | null;
+  avatar_color: string | null;
+  avatar_url: string | null;
+  user_status: string;
+  role_key: string;
+  role_name: string;
+}
+
 export type OrgCapabilityKind = 'mcp_server' | 'mcp_tool' | 'skill';
 export type OrgCapabilityRisk = 'read' | 'write' | 'money';
 export type OrgCapabilityStatus = 'active' | 'disabled';
@@ -438,6 +454,18 @@ export function createOrgStore(database: Database) {
     return grantor && role && coversRole(grantor, role) ? role : undefined;
   }
 
+  /**
+   * Roles the actor may assign to another member (invite or role change):
+   * non-owner roles fully covered by the actor's own permissions and grants.
+   */
+  function listGrantableRoles(orgId: string, actorId: string): OrgRole[] {
+    const grantor = getInviteGrantor(orgId, actorId);
+    if (!grantor) return [];
+    return store
+      .listOrgRoles(orgId)
+      .filter((role) => role.key !== 'owner' && coversRole(grantor, role));
+  }
+
   function canTransferOwnership(orgId: string, actorId: string): boolean {
     return (
       !isPersonalOrganization(orgId) &&
@@ -568,6 +596,24 @@ export function createOrgStore(database: Database) {
           `SELECT ${MEMBER_COLUMNS} FROM org_members WHERE org_id = ? ORDER BY user_id`,
         )
         .all(orgId) as OrgMember[];
+    },
+    listOrgMembersDetailed(orgId: string): OrgMemberDetail[] {
+      return database
+        .prepare(
+          `SELECT m.org_id, m.user_id, m.role_id, m.status, m.created_at, m.updated_at,
+                  u.username, u.display_name, u.avatar_emoji, u.avatar_color,
+                  u.avatar_url, u.status AS user_status,
+                  r.key AS role_key, r.name AS role_name
+             FROM org_members m
+             JOIN users u ON u.id = m.user_id
+             JOIN org_roles r ON r.org_id = m.org_id AND r.id = m.role_id
+            WHERE m.org_id = @orgId
+            ORDER BY CASE WHEN m.user_id =
+                            (SELECT owner_user_id FROM organizations WHERE id = @orgId)
+                          THEN 0 ELSE 1 END,
+                     m.created_at, m.user_id`,
+        )
+        .all({ orgId }) as OrgMemberDetail[];
     },
     addOrgMember(
       orgId: string,
@@ -780,6 +826,7 @@ export function createOrgStore(database: Database) {
     getAuthorizedRole,
     getManageableMemberRole,
     getManageableRole,
+    listGrantableRoles,
     canTransferOwnership,
 
     createTeamOrganization(

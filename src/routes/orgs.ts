@@ -5,6 +5,7 @@ import { WorkspaceRuntimeQuiesceError } from '../agent-profile-runtime.js';
 import { getOrgStore } from '../db.js';
 import { logger } from '../logger.js';
 import { authMiddleware } from '../middleware/auth.js';
+import { getOrgIdForRequest } from '../org-acl.js';
 import {
   normalizeCapabilityGrantList,
   parseOrgCapabilityRef,
@@ -158,14 +159,42 @@ orgRoutes.get('/', (c) => {
 });
 
 orgRoutes.get('/current', (c) => {
-  const userId = c.get('user').id;
+  const user = c.get('user');
   const store = getOrgStore();
-  const orgId = store.getPersonalOrgId(userId);
-  const org =
-    orgId &&
-    store.getActiveMemberRole(orgId, userId) &&
-    store.getOrganization(orgId);
-  return org ? c.json({ org: publicOrg(org) }) : notFound(c);
+  // `?orgId=` is the organization transport shared with the rest of the API:
+  // `getOrgIdForRequest` resolves the requested organization or falls back to
+  // the caller's personal one, and rejects organizations the caller cannot
+  // use. The management page also needs the caller's own role, the roles it
+  // may assign, and (when it may edit Agents) the registered capabilities.
+  const orgId = getOrgIdForRequest(
+    user,
+    c.req.query('orgId') || undefined,
+    'workspace.use',
+  );
+  const org = orgId && store.getOrganization(orgId);
+  const role = orgId && store.getActiveMemberRole(orgId, user.id);
+  if (!org || !role) return notFound(c);
+
+  const canEditAgents = role.permissions.includes('agent.edit');
+  const canManageOrg = role.permissions.includes('org.manage');
+  return c.json({
+    org: publicOrg(org),
+    member: store.getOrgMember(orgId, user.id) ?? null,
+    role: publicRole(role),
+    permissions: role.permissions,
+    available_permissions: [...ORG_PERMISSIONS],
+    grantable_role_ids: store
+      .listGrantableRoles(orgId, user.id)
+      .map((grantable) => grantable.id),
+    capability_options:
+      canEditAgents || canManageOrg
+        ? store.listActiveOrgCapabilities(orgId).map((capability) => ({
+            ref: capability.ref,
+            kind: capability.kind,
+            risk: capability.risk,
+          }))
+        : [],
+  });
 });
 
 orgRoutes.get('/:orgId', (c) => {
@@ -192,7 +221,7 @@ orgRoutes.get('/:orgId/members', (c) => {
   const store = getOrgStore();
   if (!store.getAuthorizedRole(orgId, c.get('user').id, 'org.members.manage'))
     return notFound(c);
-  return c.json({ members: store.listOrgMembers(orgId) });
+  return c.json({ members: store.listOrgMembersDetailed(orgId) });
 });
 
 orgRoutes.post('/invites/redeem', async (c) => {

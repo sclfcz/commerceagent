@@ -209,6 +209,7 @@ export function EffectiveCapabilitiesPreview({
               entries={preview.mcp.entries}
               conflicts={preview.mcp.conflicts}
             />
+            {preview.org && <OrgScopeRow org={preview.org} />}
             <RunContextRow
               snapshot={runContext}
               status={runContextStatus}
@@ -228,6 +229,73 @@ export function EffectiveCapabilitiesPreview({
         ) : null}
       </div>
     </section>
+  );
+}
+
+function unavailableReasonLabel(reason: string): string {
+  switch (reason) {
+    case 'not_granted':
+      return '因岗位未授权';
+    case 'org_not_registered':
+      return '未在组织登记';
+    case 'system_admin_only':
+      return '仅系统管理员可用';
+    default:
+      return reason;
+  }
+}
+
+function OrgScopeRow({
+  org,
+}: {
+  org: NonNullable<AgentCapabilityPreview['org']>;
+}) {
+  return (
+    <PreviewRow label="组织授权">
+      <Badge variant="secondary">
+        {org.runAs === 'member' ? '成员岗位身份' : '服务身份'}
+      </Badge>
+      {org.actorRole && (
+        <span className="text-xs text-muted-foreground">
+          来源岗位：{org.actorRole.name}（v{org.actorRole.version}）
+        </span>
+      )}
+      {!org.active && (
+        <span className="text-xs text-muted-foreground">
+          当前组织未登记能力，组织层不限制能力
+        </span>
+      )}
+      {org.active && org.blocked.length === 0 && (
+        <span className="text-xs text-muted-foreground">
+          组织登记与岗位授予没有拦截任何能力
+        </span>
+      )}
+      {org.blocked.length > 0 && (
+        <div className="basis-full space-y-1">
+          <span className="text-[11px] font-medium text-warning">
+            {org.blocked.length} 项被组织策略拦截
+          </span>
+          <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto">
+            {org.blocked.map((blocked) => (
+              <Badge
+                key={blocked.ref}
+                variant="outline"
+                className="border-warning/40 text-warning"
+                title={`${blocked.kind} · ${blocked.reason}`}
+              >
+                {blocked.ref} · {unavailableReasonLabel(blocked.reason)}
+              </Badge>
+            ))}
+          </div>
+        </div>
+      )}
+      {org.disallowedTools.length > 0 && (
+        <p className="basis-full text-[11px] leading-5 text-muted-foreground">
+          已登记但未授予的 MCP 工具进入 disallowedTools：
+          {org.disallowedTools.join('、')}
+        </p>
+      )}
+    </PreviewRow>
   );
 }
 
@@ -436,9 +504,16 @@ function CapabilityEntriesRow({
               variant="outline"
               className={!entry.available ? 'opacity-50 line-through' : ''}
               title={
-                entry.overrides.length > 0
-                  ? `覆盖：${entry.overrides.map(capabilitySourceLabel).join('、')}`
-                  : undefined
+                [
+                  entry.overrides.length > 0
+                    ? `覆盖：${entry.overrides.map(capabilitySourceLabel).join('、')}`
+                    : null,
+                  entry.unavailableReason
+                    ? unavailableReasonLabel(entry.unavailableReason)
+                    : null,
+                ]
+                  .filter(Boolean)
+                  .join(' · ') || undefined
               }
             >
               {entry.id} · {capabilitySourceLabel(entry.source)}

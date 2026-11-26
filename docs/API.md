@@ -50,7 +50,7 @@ NULL、资源不存在或调用者无权时统一返回 `404`。
 | --------------------------------------------------------------------- | ------ | -------------------------------------- |
 | `/api/orgs`                                                           | GET    | Login，只列自己已加入的 active 组织    |
 | `/api/orgs`                                                           | POST   | Login，创建团队组织并成为 owner        |
-| `/api/orgs/current`                                                   | GET    | Login，个人默认组织                    |
+| `/api/orgs/current`                                                   | GET    | Login，`?orgId=` 或个人默认组织        |
 | `/api/orgs/:orgId`                                                    | GET    | 已加入组织                             |
 | `/api/orgs/:orgId/members`                                            | GET    | `org.members.manage`                   |
 | `/api/orgs/:orgId/invites`                                            | POST   | `org.members.manage`，一次性、带时效   |
@@ -71,6 +71,16 @@ NULL、资源不存在或调用者无权时统一返回 `404`。
 | `/api/orgs/:orgId/members/:userId/im-identities`                      | GET    | `org.members.manage` 或本人            |
 | `/api/orgs/:orgId/members/:userId/im-identities`                      | POST   | `org.members.manage`                   |
 | `/api/orgs/:orgId/members/:userId/im-identities/:accountId/:senderId` | DELETE | `org.members.manage`                   |
+
+`GET /api/orgs/current` 用 `?orgId=` 选择当前组织，解析规则与
+`getOrgIdForRequest` 一致（省略时为个人组织，无法使用或已不是成员时返回 `404`，
+不回退其他组织）。响应包含 `org`、`member`、`role`、`permissions`、
+`available_permissions`、`grantable_role_ids`，以及仅在调用者持有 `agent.edit`
+或 `org.manage` 时返回的 `capability_options`（同组织 active 能力的
+`ref` / `kind` / `risk`）。`grantable_role_ids` 是调用者能授出且可分配的岗位；
+owner 岗位与其他超出租户权限的岗位不出现。`GET /api/orgs/:orgId/members`
+在成员行上附带 `username`、`display_name`、头像、`user_status` 以及岗位的
+`role_key` / `role_name`，owner 排在首位；权限仍只由 `org.members.manage` 决定。
 
 岗位权限点：控制面 `org.manage`、`org.members.manage`、`org.billing.view`、
 `org.billing.manage`、`workspace.create`、`workspace.edit`、`workspace.delete`、
@@ -119,7 +129,9 @@ Public：
 
 ## 工作区、消息和运行控制
 
-- `GET|POST /api/groups`
+- `GET|POST /api/groups`；`GET` 接受可选 `?orgId=`（`getOrgIdForRequest`），
+  只返回该组织内调用者可访问的工作区。组织不可用或调用者已不是成员时返回
+  `404`，客户端应重置为个人组织，不能静默回退到其他组织。
 - `PATCH|DELETE /api/groups/:jid`
 - `PATCH /api/groups/:jid/agent-profile`
 - `POST /api/groups/:jid/stop`
@@ -289,6 +301,11 @@ HTTP 状态为 409；请求不会停止现有 Runner，也不会修改绑定。
 `service_grants`（能力引用数组，最多 200 项）。`service_grants` 中的非通配引用必须
 是该 Profile 所属组织已登记且启用的能力；`host_skill` 在团队组织被拒绝；
 `run_as=member` 时 `service_grants` 只能为空。
+
+`GET /api/agent-profiles?orgId=` 对没有 `agent.edit` 的岗位返回精简投影：其中包含
+`run_as` 与基础展示字段，供会话级 Profile 选择使用；提示词、运行策略与
+`service_grants` 仍只对编辑者可见。`GET /api/groups/:jid/agents` 的会话行包含
+`created_by` 与 `agent_profile_id`，页面据此展示当前选择并交给后端判定切换权限。
 
 `member` 型 Profile 只能用于会话级选择（`PUT /api/groups/:jid/agents/:agentId/agent-profile`），
 工作区绑定、IM 默认挂载和定时任务都拒绝 `member` 型：工作区没有逐轮 actor，

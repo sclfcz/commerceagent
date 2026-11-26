@@ -135,6 +135,69 @@ test('issues a one-time invite and lets the member redeem it', async () => {
   as('owner');
 });
 
+test('current organization context reports role, permissions and grantable roles', async () => {
+  as('owner');
+  const personal = await (await call('GET', '/current')).json();
+  expect(personal.org.id).toBe('personal:owner');
+  expect(personal.role.key).toBe('owner');
+  expect(personal.permissions).toContain('org.manage');
+  expect(personal.available_permissions).toEqual(
+    expect.arrayContaining(['org.manage', 'workspace.use', 'agent.edit']),
+  );
+  // A personal organization never assigns roles to anyone else.
+  expect(personal.grantable_role_ids).toEqual([]);
+
+  const team = await (await call('GET', `/current?orgId=${teamOrgId}`)).json();
+  expect(team.org.id).toBe(teamOrgId);
+  const roles = (await (await call('GET', `/${teamOrgId}/roles`)).json())
+    .roles as Array<{ id: string; key: string }>;
+  const roleId = (key: string) => roles.find((role) => role.key === key)!.id;
+  expect(team.grantable_role_ids).toEqual(
+    expect.arrayContaining([
+      roleId('admin'),
+      roleId('operator'),
+      roleId('support'),
+    ]),
+  );
+  expect(team.grantable_role_ids).not.toContain(roleId('owner'));
+  expect(team.capability_options).toEqual([]);
+
+  // The operator was added by the invite test and cannot assign roles.
+  as('worker');
+  const workerTeam = await (
+    await call('GET', `/current?orgId=${teamOrgId}`)
+  ).json();
+  expect(workerTeam.role.key).toBe('operator');
+  expect(workerTeam.permissions).toEqual(
+    expect.arrayContaining(['workspace.use', 'agent.use', 'usage.view']),
+  );
+  expect(workerTeam.grantable_role_ids).toEqual([]);
+  // Another user's personal organization never resolves.
+  await expect(
+    call('GET', '/current?orgId=personal:owner'),
+  ).resolves.toMatchObject({ status: 404 });
+  as('owner');
+});
+
+test('member list carries account and role display fields, owner first', async () => {
+  const body = await (await call('GET', `/${teamOrgId}/members`)).json();
+  expect(body.members[0]).toMatchObject({
+    user_id: 'owner',
+    username: 'owner',
+    role_key: 'owner',
+  });
+  expect(
+    body.members.find(
+      (member: { user_id: string }) => member.user_id === 'worker',
+    ),
+  ).toMatchObject({
+    display_name: 'Worker',
+    user_status: 'active',
+    role_key: 'operator',
+    role_name: '运营',
+  });
+});
+
 test('personal organizations cannot issue invites', async () => {
   const roles = await (await call('GET', '/personal:owner')).json();
   expect(roles.org.is_personal).toBe(true);

@@ -52,6 +52,8 @@ export interface CreateWorkspaceOptions {
   additional_mounts?: AdditionalMountInput[];
 }
 
+export type AgentProfileRunAs = 'service' | 'member';
+
 export interface AgentProfile {
   id: string;
   owner_user_id: string;
@@ -68,6 +70,10 @@ export interface AgentProfile {
   avatar_url: string | null;
   /** Null means inherit the system default model configuration. */
   model_config_id: string | null;
+  /** Which identity a turn runs as; service profiles may bind workspaces. */
+  run_as?: AgentProfileRunAs;
+  /** Organization capability refs a service identity may use. */
+  service_grants?: string[];
   runtime_policy: AgentProfileRuntimePolicy;
   /** Policy after applying system defaults and current authorization. */
   effective_runtime_policy?: AgentProfileRuntimePolicy;
@@ -245,7 +251,34 @@ export interface EffectiveCapabilityEntry {
   source: CapabilityLayerSource;
   overrides: CapabilityLayerSource[];
   available: boolean;
-  unavailableReason?: 'system_admin_only';
+  unavailableReason?:
+    | 'system_admin_only'
+    | 'org_not_registered'
+    | 'not_granted';
+}
+
+export interface OrgCapabilityActorRole {
+  key: string;
+  name: string;
+  version: number;
+}
+
+export interface BlockedOrgCapability {
+  ref: string;
+  kind: 'skill' | 'host_skill' | 'mcp_server' | 'mcp_tool';
+  reason: 'org_not_registered' | 'not_granted';
+  scope?: 'system' | 'user';
+  id?: string;
+  toolName?: string;
+}
+
+export interface AgentCapabilityPreviewOrg {
+  active: boolean;
+  managedKinds: Array<'skill' | 'host_skill' | 'mcp'>;
+  runAs: AgentProfileRunAs;
+  actorRole: OrgCapabilityActorRole | null;
+  blocked: BlockedOrgCapability[];
+  disallowedTools: string[];
 }
 
 export interface AgentCapabilityPreview {
@@ -276,6 +309,7 @@ export interface AgentCapabilityPreview {
     entries: EffectiveCapabilityEntry[];
     conflicts: string[];
   };
+  org: AgentCapabilityPreviewOrg | null;
   notes: string[];
 }
 
@@ -364,6 +398,8 @@ export interface AgentInfo {
   created_at: string;
   completed_at?: string;
   result_summary?: string;
+  created_by?: string | null;
+  agent_profile_id?: string | null;
   linked_im_groups?: Array<{ jid: string; name: string }>;
   source_kind?: 'manual' | 'native_thread' | 'feishu_thread' | 'auto_im' | null;
   thread_id?: string | null;

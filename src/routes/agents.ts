@@ -357,6 +357,11 @@ router.get('/:jid/agents', authMiddleware, async (c) => {
         created_at: a.created_at,
         completed_at: a.completed_at,
         result_summary: a.result_summary,
+        // Session-level profile switching is offered to the creator (and the
+        // workspace owner), so both the current selection and the creator are
+        // part of the list projection.
+        created_by: a.created_by ?? null,
+        agent_profile_id: a.agent_profile_id ?? null,
         source_kind: a.source_kind ?? null,
         thread_id: a.thread_id ?? null,
         root_message_id: a.root_message_id ?? null,

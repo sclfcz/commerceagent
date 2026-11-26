@@ -57,6 +57,7 @@ const TerminalPanel = lazy(() =>
 );
 import { ImBindingDialog } from './ImBindingDialog';
 import { SessionSidebar } from './SessionSidebar';
+import { SessionProfileDialog } from './SessionProfileDialog';
 import { showToast } from '../../utils/toast';
 import {
   getWorkspaceLastAgent,
@@ -144,6 +145,7 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
     agentId: string;
     name: string;
   } | null>(null);
+  const [profileAgentId, setProfileAgentId] = useState<string | null>(null);
   const [imStatus, setImStatus] = useState<Record<string, boolean> | null>(
     null,
   );
@@ -786,6 +788,9 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
         setRenameTarget({ agentId: id, name: currentName });
       }}
       onDeleteSession={handleDeleteSession}
+      onSwitchProfile={
+        canModifyWorkspaceConfig ? (id) => setProfileAgentId(id) : undefined
+      }
       onBindSession={(id) => {
         setBindingAgentId(id ?? MAIN_BINDING);
       }}
@@ -1405,6 +1410,22 @@ export function ChatView({ groupJid, onBack, headerLeft }: ChatViewProps) {
           }}
         />
       )}
+
+      <SessionProfileDialog
+        open={profileAgentId !== null}
+        onOpenChange={(open) => {
+          if (!open) setProfileAgentId(null);
+        }}
+        jid={groupJid}
+        agent={
+          profileAgentId
+            ? (agents.find((item) => item.id === profileAgentId) ?? null)
+            : null
+        }
+        onSwitched={() => {
+          loadAgents(groupJid, { force: true });
+        }}
+      />
 
       <PromptDialog
         open={renameTarget !== null}

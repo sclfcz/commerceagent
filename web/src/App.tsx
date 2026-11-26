@@ -73,6 +73,9 @@ const CapabilitiesPage = lazy(() =>
     default: m.CapabilitiesPage,
   })),
 );
+const OrgPage = lazy(() =>
+  import('./pages/OrgPage').then((m) => ({ default: m.OrgPage })),
+);
 
 function UsageRouteFallback() {
   return (
@@ -207,6 +210,14 @@ const appRoutes = createRoutesFromElements(
         element={
           <Suspense fallback={null}>
             <CapabilitiesPage />
+          </Suspense>
+        }
+      />
+      <Route
+        path="/org/:section?"
+        element={
+          <Suspense fallback={null}>
+            <OrgPage />
           </Suspense>
         }
       />
