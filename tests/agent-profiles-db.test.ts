@@ -39,6 +39,7 @@ const {
   ensureUserHomeGroup,
   getOrCreateDefaultAgentProfile,
   getRegisteredGroup,
+  getOrgStore,
 } = await import('../src/db.js');
 
 beforeAll(() => {
@@ -201,6 +202,25 @@ describe('AgentProfile DB model', () => {
       identityPrompt: '以研究员身份回答。',
       includeClaudePreset: false,
     });
+    const probe = new Database(path.join(tmpStoreDir, 'messages.db'), {
+      readonly: true,
+    });
+    try {
+      expect(
+        probe
+          .prepare(
+            'SELECT org_id, run_as, service_grants FROM agent_profiles WHERE id = ?',
+          )
+          .get(profile.id),
+      ).toEqual({
+        org_id: 'personal:agent-profile-user-b',
+        run_as: 'service',
+        service_grants: '["mcp:*","skill:*"]',
+      });
+      expect(profile).not.toHaveProperty('org_id');
+    } finally {
+      probe.close();
+    }
     const folder = 'agent-profile-workspace-b';
     setRegisteredGroup('web:agent-profile-workspace-b', {
       name: 'Workspace B',
@@ -761,5 +781,33 @@ describe('AgentProfile DB model', () => {
       getAgentChannelMount('telegram:agent-profile-channel-f'),
     ).toMatchObject({ agent_profile_id: null });
     expect(archiveAgentProfile(profile.id, 'agent-profile-user-f')).toBe('ok');
+  });
+});
+
+describe('AgentProfile run identity', () => {
+  test('persists run_as and service_grants and versions grant changes', () => {
+    seedUser('agent-profile-run-as');
+    const orgId = getOrgStore().getPersonalOrgId('agent-profile-run-as')!;
+    const profile = createAgentProfile({
+      orgId,
+      ownerUserId: 'agent-profile-run-as',
+      name: 'Service Run Identity',
+      runAs: 'service',
+      serviceGrants: ['skill:writer'],
+    });
+    expect(profile.run_as).toBe('service');
+    expect(profile.service_grants).toEqual(['skill:writer']);
+
+    const member = updateAgentProfile(profile.id, 'agent-profile-run-as', {
+      runAs: 'member',
+      serviceGrants: [],
+    });
+    expect(member.run_as).toBe('member');
+    expect(member.service_grants).toEqual([]);
+    expect(member.version).toBeGreaterThan(profile.version);
+
+    expect(() =>
+      assignWorkspaceAgentProfile('run-as-folder', member.id),
+    ).toThrow(/Member-type AgentProfile/);
   });
 });

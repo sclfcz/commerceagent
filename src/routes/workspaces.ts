@@ -7,6 +7,7 @@ import {
   isHostExecutionGroup,
 } from '../web-context.js';
 import { authMiddleware } from '../middleware/auth.js';
+import { can } from '../org-acl.js';
 import type { AuthUser, RegisteredGroup } from '../types.js';
 import {
   getAgentProfile,
@@ -61,6 +62,16 @@ function canInspectGovernance(
   access: ResolvedWorkspaceAccess,
 ): boolean {
   return hasHostExecutionPermission(user) || canModifyGroup(user, access.group);
+}
+
+function canInspectChannelGovernance(
+  user: AuthUser,
+  access: ResolvedWorkspaceAccess,
+): boolean {
+  return (
+    canInspectGovernance(user, access) &&
+    can(user, { type: 'group', id: access.workspace.jid }, 'channel.manage')
+  );
 }
 
 function getAgentProfileSnapshot(
@@ -191,7 +202,7 @@ workspaceRoutes.get('/', authMiddleware, (c) => {
 workspaceRoutes.get('/mounts', authMiddleware, (c) => {
   const user = c.get('user') as AuthUser;
   const channelMounts = listVisibleWorkspaces(user)
-    .filter((access) => canInspectGovernance(user, access))
+    .filter((access) => canInspectChannelGovernance(user, access))
     .flatMap((access) =>
       listAgentChannelMountsByWorkspace(access.workspace.jid).map(
         serializeMount,
@@ -291,7 +302,7 @@ workspaceRoutes.get('/:jid', authMiddleware, (c) => {
         updated_at: session.updated_at,
       }))
     : undefined;
-  const channelMounts = inspectGovernance
+  const channelMounts = canInspectChannelGovernance(user, access)
     ? listAgentChannelMountsByWorkspace(workspace.jid).map(serializeMount)
     : undefined;
 
@@ -312,10 +323,7 @@ workspaceRoutes.get('/:jid/runtime-sessions', authMiddleware, (c) => {
     return c.json({ error: 'Workspace not found' }, 404);
   }
   if (!canInspectGovernance(user, access)) {
-    return c.json(
-      { error: 'Only the workspace owner can inspect runtime sessions' },
-      403,
-    );
+    return c.json({ error: 'Workspace not found' }, 404);
   }
   return c.json({
     runtime_sessions: listWorkspaceRuntimeSessionsByWorkspace(jid),
@@ -331,11 +339,8 @@ workspaceRoutes.get('/:jid/channel-mounts', authMiddleware, (c) => {
   if (!access) {
     return c.json({ error: 'Workspace not found' }, 404);
   }
-  if (!canInspectGovernance(user, access)) {
-    return c.json(
-      { error: 'Only the workspace owner can inspect channel mounts' },
-      403,
-    );
+  if (!canInspectChannelGovernance(user, access)) {
+    return c.json({ error: 'Workspace not found' }, 404);
   }
   const channelMounts =
     listAgentChannelMountsByWorkspace(jid).map(serializeMount);

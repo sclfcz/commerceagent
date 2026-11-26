@@ -14,6 +14,7 @@ import {
 } from '../http-upload-policy.js';
 import type { Variables } from '../web-context.js';
 import { canAccessGroup, canModifyGroup, getWebDeps } from '../web-context.js';
+import { can, resourcesShareOrg } from '../org-acl.js';
 import { extractChatId, getChannelType } from '../im-channel.js';
 import {
   deleteRegisteredGroup,
@@ -42,6 +43,7 @@ import {
   getGroupsByTargetAgent,
   updateAgentLastImJid,
   countAgentProfilesByModelConfigId,
+  getWorkspaceAgentProfileId,
 } from '../db.js';
 import {
   channelConversationJid,
@@ -1683,24 +1685,53 @@ function applyRegisteredGroupUpdate(
   }
 }
 
+/**
+ * Bind targets must be editable by the caller, belong to the same organization
+ * as the IM source, and expose an Agent Profile the caller may use.
+ */
+function canBindTarget(
+  user: Pick<AuthUser, 'id' | 'role'>,
+  sourceJid: string,
+  target: RegisteredGroup & { jid: string },
+): boolean {
+  if (!canModifyGroup(user as AuthUser, target)) return false;
+  if (
+    !resourcesShareOrg(
+      { type: 'group', id: sourceJid },
+      { type: 'group', id: target.jid },
+    )
+  ) {
+    return false;
+  }
+  const profileId = getWorkspaceAgentProfileId(target.folder);
+  return (
+    !profileId || can(user, { type: 'profile', id: profileId }, 'agent.use')
+  );
+}
+
 function hasConsistentChannelAccount(
-  userId: string,
+  user: Pick<AuthUser, 'id' | 'role'>,
   imJid: string,
   group: RegisteredGroup,
 ): boolean {
+  if (!can(user, { type: 'group', id: imJid }, 'channel.manage')) return false;
   const encodedAccountId = parseChannelAddress(imJid)?.channelAccountId ?? null;
   const storedAccountId = group.channel_account_id ?? null;
   if (encodedAccountId !== storedAccountId) {
     if (!encodedAccountId && storedAccountId) {
       const account = getChannelAccount(storedAccountId);
       return (
-        account?.is_legacy_default === true && account.owner_user_id === userId
+        account?.is_legacy_default === true &&
+        can(user, { type: 'channel', id: storedAccountId }, 'channel.manage')
       );
     }
     return false;
   }
   if (!storedAccountId) return true;
-  return getChannelAccount(storedAccountId)?.owner_user_id === userId;
+  return (
+    Boolean(getChannelAccount(storedAccountId)) &&
+    can(user, { type: 'channel', id: storedAccountId }, 'channel.manage')
+  );
 }
 
 function refreshAgentLastImJid(agentId: string): void {
@@ -3125,6 +3156,12 @@ configRoutes.get('/user-im/telegram/paired-chats', authMiddleware, (c) => {
     }
   >;
   const legacy = getLegacyChannelAccount(user.id, 'telegram');
+  if (
+    legacy &&
+    !can(user, { type: 'channel', id: legacy.id }, 'channel.manage')
+  ) {
+    return c.json({ error: 'Not found' }, 404);
+  }
   const chats: Array<{ jid: string; name: string; addedAt: string }> = [];
   for (const [jid, group] of Object.entries(groups)) {
     const address = parseChannelAddress(jid);
@@ -3156,7 +3193,10 @@ configRoutes.delete(
     if (!group) {
       return c.json({ error: 'Chat not found' }, 404);
     }
-    if (group.created_by !== user.id) {
+    if (
+      !can(user, { type: 'group', id: jid }, 'channel.manage') ||
+      group.created_by !== user.id
+    ) {
       return c.json({ error: 'Not authorized to remove this chat' }, 403);
     }
     const legacy = getLegacyChannelAccount(user.id, 'telegram');
@@ -3406,6 +3446,12 @@ configRoutes.get('/user-im/qq/paired-chats', authMiddleware, (c) => {
     }
   >;
   const legacy = getLegacyChannelAccount(user.id, 'qq');
+  if (
+    legacy &&
+    !can(user, { type: 'channel', id: legacy.id }, 'channel.manage')
+  ) {
+    return c.json({ error: 'Not found' }, 404);
+  }
   const chats: Array<{ jid: string; name: string; addedAt: string }> = [];
   for (const [jid, group] of Object.entries(groups)) {
     const address = parseChannelAddress(jid);
@@ -3434,7 +3480,10 @@ configRoutes.put('/user-im/qq/paired-chats/:jid', authMiddleware, async (c) => {
   if (!group) {
     return c.json({ error: 'Chat not found' }, 404);
   }
-  if (group.created_by !== user.id) {
+  if (
+    !can(user, { type: 'group', id: jid }, 'channel.manage') ||
+    group.created_by !== user.id
+  ) {
     return c.json({ error: 'Not authorized to rename this chat' }, 403);
   }
   const legacy = getLegacyChannelAccount(user.id, 'qq');
@@ -3479,7 +3528,10 @@ configRoutes.delete(
     if (!group) {
       return c.json({ error: 'Chat not found' }, 404);
     }
-    if (group.created_by !== user.id) {
+    if (
+      !can(user, { type: 'group', id: jid }, 'channel.manage') ||
+      group.created_by !== user.id
+    ) {
       return c.json({ error: 'Not authorized to remove this chat' }, 403);
     }
     const legacy = getLegacyChannelAccount(user.id, 'qq');
@@ -4342,7 +4394,7 @@ configRoutes.put('/user-im/bindings/:imJid', authMiddleware, async (c) => {
   if (!canModifyGroup(user, { ...imGroup, jid: imJid })) {
     return c.json({ error: 'Forbidden' }, 403);
   }
-  if (!hasConsistentChannelAccount(user.id, imJid, imGroup)) {
+  if (!hasConsistentChannelAccount(user, imJid, imGroup)) {
     return c.json({ error: 'Invalid or inaccessible channel account' }, 400);
   }
 
@@ -4367,7 +4419,7 @@ configRoutes.put('/user-im/bindings/:imJid', authMiddleware, async (c) => {
     if (!canModifyGroup(user, { ...freshImGroup, jid: imJid })) {
       return c.json({ error: 'Forbidden' }, 403);
     }
-    if (!hasConsistentChannelAccount(user.id, imJid, freshImGroup)) {
+    if (!hasConsistentChannelAccount(user, imJid, freshImGroup)) {
       return c.json({ error: 'Invalid or inaccessible channel account' }, 400);
     }
     const previousTargetAgentId = freshImGroup.target_agent_id;
@@ -4437,7 +4489,7 @@ configRoutes.put('/user-im/bindings/:imJid', authMiddleware, async (c) => {
     const ownerGroup = getRegisteredGroup(agent.chat_jid);
     if (
       !ownerGroup ||
-      !canModifyGroup(user, { ...ownerGroup, jid: agent.chat_jid })
+      !canBindTarget(user, imJid, { ...ownerGroup, jid: agent.chat_jid })
     ) {
       return c.json({ error: 'Forbidden' }, 403);
     }
@@ -4461,7 +4513,7 @@ configRoutes.put('/user-im/bindings/:imJid', authMiddleware, async (c) => {
     if (!canModifyGroup(user, { ...freshImGroup, jid: imJid })) {
       return c.json({ error: 'Forbidden' }, 403);
     }
-    if (!hasConsistentChannelAccount(user.id, imJid, freshImGroup)) {
+    if (!hasConsistentChannelAccount(user, imJid, freshImGroup)) {
       return c.json({ error: 'Invalid or inaccessible channel account' }, 400);
     }
     const freshAgent = getAgent(sessionId);
@@ -4475,7 +4527,7 @@ configRoutes.put('/user-im/bindings/:imJid', authMiddleware, async (c) => {
     const freshOwnerGroup = getRegisteredGroup(freshAgent.chat_jid);
     if (
       !freshOwnerGroup ||
-      !canModifyGroup(user, {
+      !canBindTarget(user, imJid, {
         ...freshOwnerGroup,
         jid: freshAgent.chat_jid,
       })
@@ -4568,7 +4620,7 @@ configRoutes.put('/user-im/bindings/:imJid', authMiddleware, async (c) => {
     if (!targetGroup) {
       return c.json({ error: 'Target workspace not found' }, 404);
     }
-    if (!canModifyGroup(user, { ...targetGroup, jid: targetMainJid })) {
+    if (!canBindTarget(user, imJid, { ...targetGroup, jid: targetMainJid })) {
       return c.json({ error: 'Forbidden' }, 403);
     }
     const { chatInfo } = await fetchLiveChatInfo(user.id, imJid);
@@ -4584,14 +4636,16 @@ configRoutes.put('/user-im/bindings/:imJid', authMiddleware, async (c) => {
     if (!canModifyGroup(user, { ...freshImGroup, jid: imJid })) {
       return c.json({ error: 'Forbidden' }, 403);
     }
-    if (!hasConsistentChannelAccount(user.id, imJid, freshImGroup)) {
+    if (!hasConsistentChannelAccount(user, imJid, freshImGroup)) {
       return c.json({ error: 'Invalid or inaccessible channel account' }, 400);
     }
     const freshTargetGroup = getRegisteredGroup(targetMainJid);
     if (!freshTargetGroup) {
       return c.json({ error: 'Target workspace not found' }, 404);
     }
-    if (!canModifyGroup(user, { ...freshTargetGroup, jid: targetMainJid })) {
+    if (
+      !canBindTarget(user, imJid, { ...freshTargetGroup, jid: targetMainJid })
+    ) {
       return c.json({ error: 'Forbidden' }, 403);
     }
     const bindingPolicyError = conversationBindingPolicyError(

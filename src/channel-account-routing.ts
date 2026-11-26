@@ -14,14 +14,27 @@ export function resolveChannelAccountFallbackWorkspace(
     getHome: (
       ownerUserId: string,
     ) => (RegisteredGroup & { jid: string }) | undefined;
+    /** Resolve a resource's organization; team accounts must stay in it. */
+    getOrgId?: (type: 'channel' | 'group', id: string) => string | null;
   },
 ): ChannelAccountFallbackWorkspace | null {
+  const accountOrgId = lookup.getOrgId?.('channel', account.id) ?? null;
+  const teamAccount = Boolean(
+    accountOrgId && !accountOrgId.startsWith('personal:'),
+  );
   if (account.default_workspace_jid) {
     const group = lookup.getGroup(account.default_workspace_jid);
-    if (group?.created_by === account.owner_user_id) {
+    if (
+      group?.created_by === account.owner_user_id &&
+      (!accountOrgId ||
+        lookup.getOrgId?.('group', account.default_workspace_jid) ===
+          accountOrgId)
+    ) {
       return { jid: account.default_workspace_jid, folder: group.folder };
     }
   }
+  // A team account has no personal Home to fall back to.
+  if (teamAccount) return null;
   const home = lookup.getHome(account.owner_user_id);
   return home ? { jid: home.jid, folder: home.folder } : null;
 }

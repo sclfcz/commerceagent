@@ -18,6 +18,8 @@ import {
   getLegacyChannelAccount,
   getRegisteredGroup,
   getUserHomeGroup,
+  isDatabaseInitialized,
+  readResourceOrgId,
   setRegisteredGroup,
 } from './db.js';
 import { getWebDeps } from './web-context.js';
@@ -197,6 +199,18 @@ export function buildRestoreDefaultChannelMountUpdate(
       deps.getDefaultAccount(effectiveOwner, provider);
   }
 
+  // A team account only routes into its own organization; it must never fall
+  // back to its owner's personal Home.
+  // Unit callers exercise this helper without a database; organization
+  // scoping only applies when rows can actually be resolved.
+  const accountOrgId =
+    account && isDatabaseInitialized()
+      ? readResourceOrgId('channel', account.id)
+      : null;
+  const teamAccount = Boolean(
+    accountOrgId && !accountOrgId.startsWith('personal:'),
+  );
+
   let workspaceJid: string | null = null;
   if (account?.default_workspace_jid) {
     const resolved = resolveWorkspaceJid(account.default_workspace_jid, {
@@ -207,13 +221,16 @@ export function buildRestoreDefaultChannelMountUpdate(
     if (
       resolved &&
       !deps.excludedWorkspaceJids?.has(resolved) &&
-      workspace?.created_by === effectiveOwner
+      workspace?.created_by === effectiveOwner &&
+      (!accountOrgId ||
+        !isDatabaseInitialized() ||
+        readResourceOrgId('group', resolved) === accountOrgId)
     ) {
       workspaceJid = resolved;
     }
   }
 
-  if (!workspaceJid) {
+  if (!workspaceJid && !teamAccount) {
     const homeJid = deps.getHome(effectiveOwner)?.jid ?? null;
     workspaceJid =
       homeJid && !deps.excludedWorkspaceJids?.has(homeJid) ? homeJid : null;

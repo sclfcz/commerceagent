@@ -32,7 +32,7 @@ import {
   listProposedWorkspaceMemoryCandidates,
   setWorkspaceMemoryCandidateState,
 } from './memory-candidate-store.js';
-import { canAccessGroup, canModifyGroup } from './web-context.js';
+import { can } from './org-acl.js';
 import type { UserRole } from './types.js';
 
 const MAX_CONTENT_LENGTH = 32_768;
@@ -224,13 +224,13 @@ function authorizeWorkspace(
       'Workspace memory not found',
     );
   }
-  const groupWithJid = { ...group, jid: input.workspaceJid };
-  const permitted =
-    operation === 'write'
-      ? canModifyGroup(input.actor, groupWithJid)
-      : canAccessGroup(input.actor, groupWithJid);
+  const permitted = can(
+    input.actor,
+    { type: 'group', id: input.workspaceJid },
+    operation === 'write' ? 'memory.manage' : 'workspace.use',
+  );
   if (!permitted) {
-    // Deliberately hide existence. Admin follows the same owner-only policy.
+    // Deliberately hide existence; there is no platform-admin bypass.
     throw new WorkspaceMemoryServiceError(
       'not_found',
       'Workspace memory not found',

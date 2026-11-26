@@ -43,6 +43,8 @@ export interface UsagePayload {
 
 export interface RecordUsageEventOptions {
   userId: string;
+  /** Organization of the trusted runtime workspace, not the payer. */
+  orgId?: string;
   groupFolder: string;
   agentId?: string | null;
   messageId?: string | null;
@@ -155,6 +157,7 @@ export function recordUsageEvent(options: RecordUsageEventOptions): {
   const models: UsageModelRecordInput[] = priced.models.map((model) => {
     const previous = getUsagePricingBucketTotals({
       userId: options.userId,
+      orgId: options.orgId,
       groupFolder: options.groupFolder,
       source,
       model: model.model,
@@ -202,6 +205,7 @@ export function recordUsageEvent(options: RecordUsageEventOptions): {
   const result = recordUsageEventBatch({
     eventId,
     userId: options.userId,
+    orgId: options.orgId,
     groupFolder: options.groupFolder,
     agentId: options.agentId,
     messageId: options.messageId,

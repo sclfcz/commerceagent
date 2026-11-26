@@ -299,6 +299,14 @@ export interface AgentProfile {
   avatar_url: string | null;
   /** Null means inherit the system default model configuration. */
   model_config_id: string | null;
+  /**
+   * Which identity a turn runs as. `service` uses the profile's own
+   * `service_grants`; `member` uses the current user's organization role and
+   * only exists on personal runtime sessions.
+   */
+  run_as: AgentProfileRunAs;
+  /** Typed capability refs the service identity may use (`skill:<id>`, ...). */
+  service_grants: string[];
   runtime_policy: AgentProfileRuntimePolicy;
   identity_hash: string;
   version: number;
@@ -307,6 +315,8 @@ export interface AgentProfile {
   created_at: string;
   updated_at: string;
 }
+
+export type AgentProfileRunAs = 'service' | 'member';
 
 export type AgentProfilePromptMode = 'append' | 'replace';
 
@@ -808,6 +818,8 @@ export interface SubAgent {
   status: AgentStatus;
   kind: AgentKind;
   created_by: string | null;
+  /** Session-level Agent Profile override; absent means the workspace binding. */
+  agent_profile_id?: string | null;
   created_at: string;
   completed_at: string | null;
   result_summary: string | null;

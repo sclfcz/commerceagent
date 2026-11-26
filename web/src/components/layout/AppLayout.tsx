@@ -11,6 +11,7 @@ import { useBillingStore } from '../../stores/billing';
 import { useGroupsStore } from '../../stores/groups';
 import { useChatStore } from '../../stores/chat';
 import { useAuthStore } from '../../stores/auth';
+import { useOrgStore } from '../../stores/org';
 import { ErrorBoundary } from '../common/ErrorBoundary';
 
 export function AppLayout() {
@@ -41,6 +42,14 @@ export function AppLayout() {
   useEffect(() => {
     wsManager.connect();
   }, []);
+
+  // Load the organization context that scopes workspace, Agent and org requests.
+  const loadOrgs = useOrgStore((s) => s.loadOrgs);
+  const loadCurrentOrg = useOrgStore((s) => s.loadCurrent);
+  useEffect(() => {
+    void loadOrgs();
+    void loadCurrentOrg();
+  }, [loadOrgs, loadCurrentOrg]);
 
   // 加载计费状态（控制导航栏是否显示账单入口）
   const loadBillingStatus = useBillingStore((s) => s.loadBillingStatus);

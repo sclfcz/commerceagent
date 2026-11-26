@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { api } from '../api/client';
 import type { GroupInfo } from '../types';
 import { normalizeGroupInteractionMode } from '../lib/interaction-mode';
+import { currentOrgQuery } from './org';
 
 export type { GroupInfo };
 
@@ -28,7 +29,7 @@ export const useGroupsStore = create<GroupsState>((set) => ({
       const data = await api.get<{
         groups: Record<string, GroupInfo>;
         admin_host_only_mode?: boolean;
-      }>('/api/groups');
+      }>(`/api/groups${currentOrgQuery()}`);
       const groups = Object.fromEntries(
         Object.entries(data.groups).map(([jid, group]) => [
           jid,

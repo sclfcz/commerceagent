@@ -26,7 +26,9 @@ import {
   getActiveTaskRunForTask,
   getTaskRunsForTask,
   getRegisteredGroup,
+  getAgentProfileForWorkspace,
   getAllRegisteredGroups,
+  getOrgStore,
   getUserHomeGroup,
 } from '../db.js';
 import { getMergedTaskRunHistory } from '../task-run-history.js';
@@ -35,9 +37,9 @@ import { TIMEZONE } from '../config.js';
 import {
   isHostExecutionGroup,
   hasHostExecutionPermission,
-  canAccessGroup,
   getWebDeps,
 } from '../web-context.js';
+import { can, getResourceOrgId } from '../org-acl.js';
 import {
   computeNextRunForSchedule,
   computeNextRunForTaskResume,
@@ -53,15 +55,41 @@ import { getSystemSettings } from '../runtime-config.js';
 
 const tasksRoutes = new Hono<{ Variables: Variables }>();
 
+/** Scheduled runs have no interactive actor, so member profiles are refused. */
+function memberProfileTaskError(
+  folder: string,
+  ownerUserId?: string | null,
+): string | null {
+  const profile = getAgentProfileForWorkspace(folder, ownerUserId ?? null);
+  return profile?.run_as === 'member'
+    ? '定时任务使用服务身份运行，不能使用 member 型智能体'
+    : null;
+}
+
+function manageableOrgIds(authUser: AuthUser): string[] {
+  return getOrgStore()
+    .listActiveOrganizations(authUser.id)
+    .filter((org) => can(authUser, { type: 'org', id: org.id }, 'task.manage'))
+    .map((org) => org.id);
+}
+
+function canManageTask(authUser: AuthUser, task: ScheduledTask): boolean {
+  return can(authUser, { type: 'task', id: task.id }, 'task.manage');
+}
+
+function canManageTarget(authUser: AuthUser, jid: string): boolean {
+  return (
+    getRegisteredGroup(jid) !== undefined &&
+    can(authUser, { type: 'group', id: jid }, 'task.manage')
+  );
+}
+
 function canViewTask(task: ScheduledTask, authUser: AuthUser): boolean {
   if (task.execution_mode === 'host' && authUser.role !== 'admin') return false;
   const group = getRegisteredGroup(task.chat_jid);
-  if (!group) return authUser.role === 'admin';
+  if (!group) return false;
   return (
-    canAccessGroup(
-      { id: authUser.id, role: authUser.role },
-      { ...group, jid: task.chat_jid },
-    ) &&
+    canManageTask(authUser, task) &&
     (!isHostExecutionGroup(group) || hasHostExecutionPermission(authUser))
   );
 }
@@ -117,11 +145,12 @@ function revisionConflict(c: Context, task: ScheduledTask) {
 
 tasksRoutes.get('/', authMiddleware, async (c) => {
   const authUser = c.get('user') as AuthUser;
-  const allGroups = getAllRegisteredGroups();
+  const orgIds = manageableOrgIds(authUser);
+  const allGroups = getAllRegisteredGroups(orgIds);
   const includeDeleted = c.req.query('include_deleted') === '1';
   const taskDefinitions = includeDeleted
-    ? [...getAllTasks(), ...getDeletedTasks()]
-    : getAllTasks();
+    ? [...getAllTasks(orgIds), ...getDeletedTasks(orgIds)]
+    : getAllTasks(orgIds);
   const visibleDefinitions = taskDefinitions.filter((task) =>
     canViewTask(task, authUser),
   );
@@ -147,13 +176,7 @@ tasksRoutes.get('/', authMiddleware, async (c) => {
   // write; this filter is purely for surface consistency.
   const groupNames: Record<string, string> = {};
   for (const [jid, group] of Object.entries(allGroups)) {
-    if (
-      !canAccessGroup(
-        { id: authUser.id, role: authUser.role },
-        { ...group, jid },
-      )
-    )
-      continue;
+    if (!can(authUser, { type: 'group', id: jid }, 'workspace.use')) continue;
     if (isHostExecutionGroup(group) && !hasHostExecutionPermission(authUser))
       continue;
     groupNames[jid] = group.name || jid;
@@ -225,7 +248,7 @@ tasksRoutes.post('/', authMiddleware, async (c) => {
     );
   }
 
-  if (!canAccessGroup({ id: authUser.id, role: authUser.role }, group)) {
+  if (!canManageTarget(authUser, chatJid)) {
     return c.json({ error: 'Group not found' }, 404);
   }
   if (isHostExecutionGroup(group) && !hasHostExecutionPermission(authUser)) {
@@ -233,6 +256,14 @@ tasksRoutes.post('/', authMiddleware, async (c) => {
       { error: 'Insufficient permissions for host execution mode' },
       403,
     );
+  }
+
+  const memberProfileError = memberProfileTaskError(
+    groupFolder,
+    group.created_by,
+  );
+  if (memberProfileError) {
+    return c.json({ error: memberProfileError }, 400);
   }
 
   // Only admin can create script tasks
@@ -296,23 +327,26 @@ tasksRoutes.post('/', authMiddleware, async (c) => {
     );
   }
 
-  createTask({
-    id: taskId,
-    group_folder: groupFolder,
-    chat_jid: chatJid,
-    prompt: prompt || '',
-    schedule_type,
-    schedule_value,
-    context_mode: validation.data.context_mode || 'isolated',
-    execution_type: execType,
-    execution_mode: taskExecutionMode,
-    script_command: script_command ?? null,
-    next_run: nextRun,
-    status: 'active',
-    created_at: now,
-    created_by: authUser.id,
-    notify_channels: notify_channels ?? null,
-  });
+  createTask(
+    {
+      id: taskId,
+      group_folder: groupFolder,
+      chat_jid: chatJid,
+      prompt: prompt || '',
+      schedule_type,
+      schedule_value,
+      context_mode: validation.data.context_mode || 'isolated',
+      execution_type: execType,
+      execution_mode: taskExecutionMode,
+      script_command: script_command ?? null,
+      next_run: nextRun,
+      status: 'active',
+      created_at: now,
+      created_by: authUser.id,
+      notify_channels: notify_channels ?? null,
+    },
+    getResourceOrgId({ type: 'group', id: String(chatJid) }) ?? undefined,
+  );
   notifyTaskSchedulerChanged();
 
   return c.json({ success: true, taskId });
@@ -398,19 +432,14 @@ tasksRoutes.patch('/:id', authMiddleware, async (c) => {
   if (!existing) return c.json({ error: 'Task not found' }, 404);
   const authUser = c.get('user') as AuthUser;
   const group = getRegisteredGroup(existing.chat_jid);
-  if (!group) {
-    if (authUser.role !== 'admin')
-      return c.json({ error: 'Task not found' }, 404);
-  } else {
-    if (!canAccessGroup({ id: authUser.id, role: authUser.role }, group)) {
-      return c.json({ error: 'Task not found' }, 404);
-    }
-    if (isHostExecutionGroup(group) && !hasHostExecutionPermission(authUser)) {
-      return c.json(
-        { error: 'Insufficient permissions for host execution mode' },
-        403,
-      );
-    }
+  if (!group || !canManageTask(authUser, existing)) {
+    return c.json({ error: 'Task not found' }, 404);
+  }
+  if (isHostExecutionGroup(group) && !hasHostExecutionPermission(authUser)) {
+    return c.json(
+      { error: 'Insufficient permissions for host execution mode' },
+      403,
+    );
   }
   const body = await c.req.json().catch(() => ({}));
   const rawExpectedRevision = (body as Record<string, unknown>)
@@ -507,10 +536,8 @@ tasksRoutes.patch('/:id', authMiddleware, async (c) => {
     if (!targetGroup) {
       return c.json({ error: '目标群组不存在' }, 404);
     }
-    if (
-      !canAccessGroup({ id: authUser.id, role: authUser.role }, targetGroup)
-    ) {
-      return c.json({ error: '无权访问目标群组' }, 403);
+    if (!canManageTarget(authUser, validation.data.chat_jid)) {
+      return c.json({ error: '目标群组不存在' }, 404);
     }
     // Keep group_folder in sync with chat_jid
     patchData.group_folder = targetGroup.folder;
@@ -640,6 +667,15 @@ tasksRoutes.patch('/:id', authMiddleware, async (c) => {
     }
   }
 
+  const existingGroup = getRegisteredGroup(existing.chat_jid);
+  const memberProfileError = memberProfileTaskError(
+    existing.group_folder,
+    existingGroup?.created_by,
+  );
+  if (memberProfileError) {
+    return c.json({ error: memberProfileError }, 400);
+  }
+
   const mutation = updateTaskWithRevision(id, expectedRevision, patchData);
   if (mutation.status === 'not_found') {
     return c.json({ error: 'Task not found' }, 404);
@@ -658,19 +694,14 @@ tasksRoutes.delete('/:id', authMiddleware, (c) => {
   if (!existing) return c.json({ error: 'Task not found' }, 404);
   const authUser = c.get('user') as AuthUser;
   const group = getRegisteredGroup(existing.chat_jid);
-  if (!group) {
-    if (authUser.role !== 'admin')
-      return c.json({ error: 'Task not found' }, 404);
-  } else {
-    if (!canAccessGroup({ id: authUser.id, role: authUser.role }, group)) {
-      return c.json({ error: 'Task not found' }, 404);
-    }
-    if (isHostExecutionGroup(group) && !hasHostExecutionPermission(authUser)) {
-      return c.json(
-        { error: 'Insufficient permissions for host execution mode' },
-        403,
-      );
-    }
+  if (!group || !canManageTask(authUser, existing)) {
+    return c.json({ error: 'Task not found' }, 404);
+  }
+  if (isHostExecutionGroup(group) && !hasHostExecutionPermission(authUser)) {
+    return c.json(
+      { error: 'Insufficient permissions for host execution mode' },
+      403,
+    );
   }
   // Only admin can delete script tasks
   if (existing.execution_type === 'script' && authUser.role !== 'admin') {
@@ -873,19 +904,14 @@ tasksRoutes.post('/:id/run', authMiddleware, async (c) => {
   if (!existing) return c.json({ error: 'Task not found' }, 404);
   const authUser = c.get('user') as AuthUser;
   const group = getRegisteredGroup(existing.chat_jid);
-  if (!group) {
-    if (authUser.role !== 'admin')
-      return c.json({ error: 'Task not found' }, 404);
-  } else {
-    if (!canAccessGroup({ id: authUser.id, role: authUser.role }, group)) {
-      return c.json({ error: 'Task not found' }, 404);
-    }
-    if (isHostExecutionGroup(group) && !hasHostExecutionPermission(authUser)) {
-      return c.json(
-        { error: 'Insufficient permissions for host execution mode' },
-        403,
-      );
-    }
+  if (!group || !canManageTask(authUser, existing)) {
+    return c.json({ error: 'Task not found' }, 404);
+  }
+  if (isHostExecutionGroup(group) && !hasHostExecutionPermission(authUser)) {
+    return c.json(
+      { error: 'Insufficient permissions for host execution mode' },
+      403,
+    );
   }
   // Only admin can run script tasks
   if (existing.execution_type === 'script' && authUser.role !== 'admin') {
@@ -933,19 +959,14 @@ tasksRoutes.get('/:id/logs', authMiddleware, (c) => {
   if (!existing) return c.json({ error: 'Task not found' }, 404);
   const authUser = c.get('user') as AuthUser;
   const group = getRegisteredGroup(existing.chat_jid);
-  if (!group) {
-    if (authUser.role !== 'admin')
-      return c.json({ error: 'Task not found' }, 404);
-  } else {
-    if (!canAccessGroup({ id: authUser.id, role: authUser.role }, group)) {
-      return c.json({ error: 'Task not found' }, 404);
-    }
-    if (isHostExecutionGroup(group) && !hasHostExecutionPermission(authUser)) {
-      return c.json(
-        { error: 'Insufficient permissions for host execution mode' },
-        403,
-      );
-    }
+  if (!group || !canManageTask(authUser, existing)) {
+    return c.json({ error: 'Task not found' }, 404);
+  }
+  if (isHostExecutionGroup(group) && !hasHostExecutionPermission(authUser)) {
+    return c.json(
+      { error: 'Insufficient permissions for host execution mode' },
+      403,
+    );
   }
   const limitRaw = parseInt(c.req.query('limit') || '20', 10);
   const limit = Math.min(
@@ -1061,7 +1082,7 @@ tasksRoutes.post('/ai', authMiddleware, async (c) => {
     // so the AI path cannot be used to bypass group-access / host-exec checks.
     const group = getRegisteredGroup(requestedChatJid);
     if (!group) return c.json({ error: 'Group not found' }, 404);
-    if (!canAccessGroup({ id: authUser.id, role: authUser.role }, group)) {
+    if (!canManageTarget(authUser, requestedChatJid)) {
       return c.json({ error: 'Group not found' }, 404);
     }
     if (isHostExecutionGroup(group) && !hasHostExecutionPermission(authUser)) {
@@ -1107,23 +1128,26 @@ tasksRoutes.post('/ai', authMiddleware, async (c) => {
 
   // Create immediately with a parsing status so the asynchronous model result
   // can be committed with the same revision contract as manual edits.
-  createTask({
-    id: taskId,
-    group_folder: groupFolder,
-    chat_jid: chatJid,
-    prompt: description,
-    schedule_type: 'cron',
-    schedule_value: '0 0 * * *', // placeholder, will be updated after parsing
-    context_mode: requestedContextMode ?? 'isolated',
-    execution_type: 'agent',
-    execution_mode: taskExecutionMode,
-    script_command: null,
-    next_run: null,
-    status: 'parsing',
-    created_at: now,
-    created_by: authUser.id,
-    notify_channels: notifyChannels,
-  });
+  createTask(
+    {
+      id: taskId,
+      group_folder: groupFolder,
+      chat_jid: chatJid,
+      prompt: description,
+      schedule_type: 'cron',
+      schedule_value: '0 0 * * *', // placeholder, will be updated after parsing
+      context_mode: requestedContextMode ?? 'isolated',
+      execution_type: 'agent',
+      execution_mode: taskExecutionMode,
+      script_command: null,
+      next_run: null,
+      status: 'parsing',
+      created_at: now,
+      created_by: authUser.id,
+      notify_channels: notifyChannels,
+    },
+    getResourceOrgId({ type: 'group', id: String(chatJid) }) ?? undefined,
+  );
   const parsingRevision = getTaskById(taskId)?.revision ?? 1;
 
   const updateParsedTask = (

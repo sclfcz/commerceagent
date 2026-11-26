@@ -31,7 +31,7 @@ function makeGroup(partial: Partial<RegisteredGroup>): RegisteredGroup {
 }
 
 describe('canSendCrossGroupMessage', () => {
-  test('admin home can send to any target', () => {
+  test('admin home gets no cross-organization bypass', () => {
     const target = makeGroup({ folder: 'other', created_by: 'someoneelse' });
     expect(
       canSendCrossGroupMessage(
@@ -41,8 +41,38 @@ describe('canSendCrossGroupMessage', () => {
         undefined,
         target,
         () => undefined,
+        false,
+        true,
+      ),
+    ).toBe(false);
+  });
+
+  test('a same-organization target still needs a real delivery path', () => {
+    const source = makeGroup({ folder: 'main', created_by: 'u1' });
+    const target = makeGroup({ folder: 'main', created_by: 'someoneelse' });
+    expect(
+      canSendCrossGroupMessage(
+        false,
+        false,
+        'main',
+        source,
+        target,
+        () => undefined,
+        true,
       ),
     ).toBe(true);
+    const unrelated = makeGroup({ folder: 'other', created_by: 'someoneelse' });
+    expect(
+      canSendCrossGroupMessage(
+        false,
+        false,
+        'main',
+        source,
+        unrelated,
+        () => undefined,
+        true,
+      ),
+    ).toBe(false);
   });
 
   test('non-home group can send to a target sharing the same folder', () => {
@@ -56,6 +86,7 @@ describe('canSendCrossGroupMessage', () => {
         source,
         target,
         () => undefined,
+        true,
       ),
     ).toBe(true);
   });
@@ -71,6 +102,7 @@ describe('canSendCrossGroupMessage', () => {
         source,
         target,
         () => undefined,
+        true,
       ),
     ).toBe(true);
   });
@@ -86,6 +118,7 @@ describe('canSendCrossGroupMessage', () => {
         source,
         target,
         () => undefined,
+        true,
       ),
     ).toBe(false);
   });
@@ -114,6 +147,7 @@ describe('canSendCrossGroupMessage', () => {
         source,
         imTarget,
         lookupGroup,
+        true,
       ),
     ).toBe(true);
     expect(lookupGroup).toHaveBeenCalledWith('web:flow-x');
@@ -147,6 +181,7 @@ describe('canSendCrossGroupMessage', () => {
         source,
         resolvedTarget,
         lookupGroup,
+        true,
       ),
     ).toBe(true);
     expect(lookupGroup).toHaveBeenCalledWith('feishu:oc_topic');
@@ -171,6 +206,7 @@ describe('canSendCrossGroupMessage', () => {
         source,
         imTarget,
         lookupGroup,
+        true,
       ),
     ).toBe(false);
   });
@@ -190,6 +226,7 @@ describe('canSendCrossGroupMessage', () => {
         source,
         imTarget,
         lookupGroup,
+        true,
       ),
     ).toBe(false);
   });
@@ -203,6 +240,7 @@ describe('canSendCrossGroupMessage', () => {
         undefined,
         undefined,
         () => undefined,
+        true,
       ),
     ).toBe(false);
   });

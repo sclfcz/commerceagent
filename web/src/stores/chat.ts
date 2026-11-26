@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { api } from '../api/client';
 import { useFileStore } from './files';
 import { useAuthStore } from './auth';
+import { currentOrgQuery } from './org';
 import {
   showToast,
   notifyIfHidden,
@@ -363,7 +364,7 @@ interface ChatState {
   agentMessages: Record<string, Message[]>; // agentId → messages
   agentWaiting: Record<string, boolean>; // agentId → waiting for reply
   agentHasMore: Record<string, boolean>; // agentId → has more messages
-  loadGroups: () => Promise<void>;
+  loadGroups: (options?: { force?: boolean }) => Promise<void>;
   selectGroup: (jid: string) => void;
   loadMessages: (jid: string, loadMore?: boolean) => Promise<void>;
   refreshMessages: (jid: string) => Promise<void>;
@@ -1651,16 +1652,17 @@ export const useChatStore = create<ChatState>((set, get) => ({
   drafts: {},
   unreadReplies: {},
 
-  loadGroups: async () => {
+  loadGroups: async (options?: { force?: boolean }) => {
     // 桌面端（侧边栏 + ChatPage）会各触发一次；同一时刻只发一个请求。
-    if (loadGroupsInFlight) return loadGroupsInFlight;
+    // 切换组织时必须绕过上一次的 in-flight 去重，否则会拿到旧组织列表。
+    if (loadGroupsInFlight && !options?.force) return loadGroupsInFlight;
     loadGroupsInFlight = (async () => {
       set({ loading: true });
       try {
         const data = await api.get<{
           groups: Record<string, GroupInfo>;
           admin_host_only_mode?: boolean;
-        }>('/api/groups');
+        }>(`/api/groups${currentOrgQuery()}`);
         const groups = Object.fromEntries(
           Object.entries(data.groups).map(([jid, group]) => [
             jid,

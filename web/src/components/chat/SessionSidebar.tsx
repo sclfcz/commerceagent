@@ -10,6 +10,7 @@ import {
   Plus,
   Search,
   Trash2,
+  UserCog,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import {
@@ -38,6 +39,8 @@ interface SessionSidebarProps {
   onRenameSession?: (id: string, name: string) => void;
   onDeleteSession: (id: string) => void;
   onBindSession?: (id: string | null) => void;
+  /** Opens the session-level AgentProfile switch for a runtime session. */
+  onSwitchProfile?: (id: string) => void;
 }
 
 function sessionActivityAt(session: AgentInfo): string {
@@ -115,6 +118,7 @@ export function SessionSidebar({
   onRenameSession,
   onDeleteSession,
   onBindSession,
+  onSwitchProfile,
 }: SessionSidebarProps) {
   const [query, setQuery] = useState('');
   const [scope, setScope] = useState<'all' | 'recent'>('all');
@@ -303,6 +307,11 @@ export function SessionSidebar({
                         ? undefined
                         : () => onDeleteSession(session.id)
                     }
+                    onSwitchProfile={
+                      onSwitchProfile
+                        ? () => onSwitchProfile(session.id)
+                        : undefined
+                    }
                   />
                 </div>
               );
@@ -367,6 +376,7 @@ function SessionRow({
   onBind,
   onRename,
   onDelete,
+  onSwitchProfile,
 }: {
   name: string;
   meta: string;
@@ -381,12 +391,14 @@ function SessionRow({
   onBind?: () => void;
   onRename?: () => void;
   onDelete?: () => void;
+  onSwitchProfile?: () => void;
 }) {
   const showMenu =
     canModify &&
     (onBind ||
       (!isMain && !readonlyTitle && onRename) ||
-      (!isMain && onDelete));
+      (!isMain && onDelete) ||
+      onSwitchProfile);
 
   return (
     <div
@@ -451,6 +463,15 @@ function SessionRow({
               >
                 <Link className="h-4 w-4" />
                 会话绑定
+              </DropdownMenuItem>
+            )}
+            {!isMain && onSwitchProfile && (
+              <DropdownMenuItem
+                onClick={onSwitchProfile}
+                className="transition-[background-color,box-shadow] duration-150 ease-out hover:bg-accent hover:text-accent-foreground hover:shadow-md focus:shadow-md data-[highlighted]:bg-accent data-[highlighted]:shadow-md active:shadow-none"
+              >
+                <UserCog className="h-4 w-4" />
+                切换 Profile
               </DropdownMenuItem>
             )}
             {!isMain && !readonlyTitle && onRename && (

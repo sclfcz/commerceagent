@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import Database from 'better-sqlite3';
-import { afterAll, describe, expect, test, vi } from 'vitest';
+import { afterAll, beforeEach, describe, expect, test, vi } from 'vitest';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'db-upgrade-safety-'));
 const store = path.join(tmp, 'db');
@@ -19,6 +19,15 @@ vi.mock('../src/logger.js', () => ({
 }));
 
 const db = await import('../src/db.js');
+
+beforeEach(() => {
+  if (db.isDatabaseInitialized()) db.closeDatabase();
+  for (const suffix of ['', '-wal', '-shm']) {
+    fs.rmSync(dbPath + suffix, { force: true });
+  }
+  fs.rmSync(migrationBackups, { recursive: true, force: true });
+  delete process.env.COMMERCEAGENT_MIGRATION_BACKUP_DIR;
+});
 
 afterAll(() => {
   delete process.env.COMMERCEAGENT_MIGRATION_BACKUP_DIR;
@@ -163,6 +172,112 @@ describe('database upgrade safety gate', () => {
   });
 });
 
+function seedV71Balance(): void {
+  const old = new Database(dbPath);
+  try {
+    old.exec(
+      fs.readFileSync(
+        new URL('./fixtures/org-schema-v71.sql', import.meta.url),
+        'utf8',
+      ),
+    );
+    old.exec(`
+      INSERT INTO users (id, username, password_hash, created_at, updated_at)
+      VALUES ('legacy', 'legacy', 'hash', '2026-08-01', '2026-08-01');
+      INSERT INTO user_balances (user_id, balance_usd, updated_at)
+      VALUES ('legacy', 31.25, '2026-08-01');
+    `);
+  } finally {
+    old.close();
+  }
+}
+
+function expectOriginalV71(file: string): void {
+  const probe = new Database(file, { readonly: true });
+  try {
+    expect(tableExists(probe, 'organizations')).toBe(false);
+    expect(
+      probe.prepare('PRAGMA table_info(user_balances)').all(),
+    ).not.toContainEqual(expect.objectContaining({ name: 'org_id' }));
+    expect(
+      probe
+        .prepare("SELECT value FROM router_state WHERE key = 'schema_version'")
+        .get(),
+    ).toEqual({ value: '71' });
+    expect(
+      probe
+        .prepare('SELECT balance_usd FROM user_balances WHERE user_id = ?')
+        .get('legacy'),
+    ).toEqual({ balance_usd: 31.25 });
+  } finally {
+    probe.close();
+  }
+}
+
+describe('v72 organization upgrade safety', () => {
+  test('keeps the original v71 data in the backup and aborts before adding org columns if backup fails', () => {
+    seedV71Balance();
+    const invalidDir = path.join(tmp, 'v72-backup-blocked');
+    fs.writeFileSync(invalidDir, 'blocks mkdir');
+    process.env.COMMERCEAGENT_MIGRATION_BACKUP_DIR = invalidDir;
+    expect(() => db.initDatabase()).toThrow(
+      /migration v71→v73: pre-migration backup failed/,
+    );
+    expectOriginalV71(dbPath);
+
+    process.env.COMMERCEAGENT_MIGRATION_BACKUP_DIR = migrationBackups;
+    db.initDatabase();
+    expect(db.getRouterState('schema_version')).toBe('73');
+    expect(db.getUserBalance('legacy').balance_usd).toBe(31.25);
+    db.closeDatabase();
+    const backups = fs.readdirSync(migrationBackups);
+    expect(backups).toHaveLength(1);
+    expect(backups[0]).toMatch(/^messages-v71-to-v73-/);
+    expectOriginalV71(path.join(migrationBackups, backups[0]));
+
+    db.initDatabase();
+    expect(fs.readdirSync(migrationBackups)).toEqual(backups);
+  });
+
+  test('rolls back v72 schema and backfill if writing the version fails', () => {
+    seedV71Balance();
+    const probe = new Database(dbPath);
+    probe.exec(`CREATE TRIGGER fail_v72_version BEFORE INSERT ON router_state
+      WHEN NEW.key = 'schema_version' AND NEW.value = '73'
+      BEGIN SELECT RAISE(ABORT, 'injected upgrade failure'); END`);
+    probe.close();
+    process.env.COMMERCEAGENT_MIGRATION_BACKUP_DIR = migrationBackups;
+    expect(() => db.initDatabase()).toThrow('injected upgrade failure');
+    expectOriginalV71(dbPath);
+  });
+
+  test('rejects a v74 database before creating tables or writing a backup', () => {
+    const future = new Database(dbPath);
+    future.exec(`CREATE TABLE router_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO router_state (key, value) VALUES ('schema_version', '74');`);
+    future.close();
+    process.env.COMMERCEAGENT_MIGRATION_BACKUP_DIR = migrationBackups;
+    expect(() => db.initDatabase()).toThrow(
+      /schema v74 is newer than supported v73; refusing downgrade/,
+    );
+    expect(fs.existsSync(migrationBackups)).toBe(false);
+    const probe = new Database(dbPath, { readonly: true });
+    try {
+      expect(tableExists(probe, 'organizations')).toBe(false);
+      expect(tableExists(probe, 'users')).toBe(false);
+      expect(
+        probe
+          .prepare(
+            "SELECT value FROM router_state WHERE key = 'schema_version'",
+          )
+          .get(),
+      ).toEqual({ value: '74' });
+    } finally {
+      probe.close();
+    }
+  });
+});
+
 describe('schema version head', () => {
   test('pins the head version so a bump stays a reviewed decision', () => {
     // Deliberately a literal. The migration tests above compare against
@@ -171,8 +286,8 @@ describe('schema version head', () => {
     // one assertion that fails when the head moves, forcing whoever bumps it
     // to confirm the matching migration block — and a test covering it —
     // actually landed. Update the literal in the same commit as the migration.
-    // v71 adds model bindings to Agent identity hashes. The v70 backfill
-    // case in tests/agent-profiles-db.test.ts covers the data migration.
-    expect(db.CURRENT_SCHEMA_VERSION).toBe(71);
+    // v72 seeds personal organizations and backfills shadow resource ownership.
+    // See tests/org-schema-v72-migration.test.ts.
+    expect(db.CURRENT_SCHEMA_VERSION).toBe(73);
   });
 });

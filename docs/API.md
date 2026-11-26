@@ -23,6 +23,7 @@
 | `/api/groups`                      | `src/routes/workspace-config.ts` | 项目 Skills/MCP               |
 | `/api/workspaces`                  | `src/routes/workspaces.ts`       | Agent-first 工作区投影        |
 | `/api/agent-profiles`              | `src/routes/agent-profiles.ts`   | 产品级 Agent                  |
+| `/api/orgs`                        | `src/routes/orgs.ts`             | 组织、成员、岗位与邀请        |
 | `/api/channel-accounts`            | `src/routes/channel-accounts.ts` | 多渠道账号                    |
 | `/api/config`                      | `src/routes/config.ts`           | Provider、系统与兼容渠道配置  |
 | `/api/tasks`                       | `src/routes/tasks.ts`            | 定时任务和运行                |
@@ -37,6 +38,73 @@
 | `/api/browse`                      | `src/routes/browse.ts`           | Host 目录选择                 |
 | `/api`                             | `src/routes/monitor.ts`          | 健康、状态和 Docker 构建      |
 | `/api/messages`、`/api/follow-ups` | `src/web.ts`                     | 消息发送和 Follow-up          |
+
+## 组织与岗位
+
+多租户组织模型以 `organizations` 为租户边界，岗位权限由 `org_roles.permissions`
+决定。个人组织 ID 为 `personal:<userId>`，固定本人且不开放邀请或转让；团队组织可
+邀请成员并按岗位授权。资源授权统一走 `src/org-acl.ts` 的 `can()`，`org_id` 为
+NULL、资源不存在或调用者无权时统一返回 `404`。
+
+| 路由                                                                  | 方法   | 权限                                   |
+| --------------------------------------------------------------------- | ------ | -------------------------------------- |
+| `/api/orgs`                                                           | GET    | Login，只列自己已加入的 active 组织    |
+| `/api/orgs`                                                           | POST   | Login，创建团队组织并成为 owner        |
+| `/api/orgs/current`                                                   | GET    | Login，`?orgId=` 或个人默认组织        |
+| `/api/orgs/:orgId`                                                    | GET    | 已加入组织                             |
+| `/api/orgs/:orgId/members`                                            | GET    | `org.members.manage`                   |
+| `/api/orgs/:orgId/invites`                                            | POST   | `org.members.manage`，一次性、带时效   |
+| `/api/orgs/invites/redeem`                                            | POST   | Login，消费组织邀请码后成为成员        |
+| `/api/orgs/:orgId/members/:userId`                                    | PATCH  | `org.members.manage`，不能改 owner     |
+| `/api/orgs/:orgId/members/:userId`                                    | DELETE | `org.members.manage`，不能移除 owner   |
+| `/api/orgs/:orgId/transfer-ownership`                                 | POST   | 仅团队组织现任 owner                   |
+| `/api/orgs/:orgId/roles`                                              | GET    | `org.members.manage`                   |
+| `/api/orgs/:orgId/roles/:roleId`                                      | GET    | `org.members.manage`                   |
+| `/api/orgs/:orgId/roles`                                              | POST   | `org.manage`，仅自定义岗位             |
+| `/api/orgs/:orgId/roles/:roleId`                                      | PATCH  | `org.manage`，仅自定义岗位             |
+| `/api/orgs/:orgId/roles/:roleId`                                      | DELETE | `org.manage`；内置或在用岗位返回 `409` |
+| `/api/orgs/:orgId/capabilities`                                       | GET    | `org.manage`                           |
+| `/api/orgs/:orgId/capabilities`                                       | POST   | `org.manage`，登记 active 能力         |
+| `/api/orgs/:orgId/capabilities/:id`                                   | PATCH  | `org.manage`，`risk` / `status`        |
+| `/api/orgs/:orgId/capabilities/:id`                                   | DELETE | `org.manage`                           |
+| `/api/orgs/:orgId/roles/:roleId/capability-grants`                    | PUT    | `org.manage`，内置岗位可改 grants      |
+| `/api/orgs/:orgId/members/:userId/im-identities`                      | GET    | `org.members.manage` 或本人            |
+| `/api/orgs/:orgId/members/:userId/im-identities`                      | POST   | `org.members.manage`                   |
+| `/api/orgs/:orgId/members/:userId/im-identities/:accountId/:senderId` | DELETE | `org.members.manage`                   |
+
+`GET /api/orgs/current` 用 `?orgId=` 选择当前组织，解析规则与
+`getOrgIdForRequest` 一致（省略时为个人组织，无法使用或已不是成员时返回 `404`，
+不回退其他组织）。响应包含 `org`、`member`、`role`、`permissions`、
+`available_permissions`、`grantable_role_ids`，以及仅在调用者持有 `agent.edit`
+或 `org.manage` 时返回的 `capability_options`（同组织 active 能力的
+`ref` / `kind` / `risk`）。`grantable_role_ids` 是调用者能授出且可分配的岗位；
+owner 岗位与其他超出租户权限的岗位不出现。`GET /api/orgs/:orgId/members`
+在成员行上附带 `username`、`display_name`、头像、`user_status` 以及岗位的
+`role_key` / `role_name`，owner 排在首位；权限仍只由 `org.members.manage` 决定。
+
+岗位权限点：控制面 `org.manage`、`org.members.manage`、`org.billing.view`、
+`org.billing.manage`、`workspace.create`、`workspace.edit`、`workspace.delete`、
+`agent.edit`、`agent.publish`、`channel.manage`、`task.manage`、`memory.manage`、
+`usage.view`；使用面 `workspace.use`、`agent.use`。内置岗位为 `owner`、`admin`、
+`operator`、`support`。组织邀请码与平台报名邀请码双向隔离。
+
+组织能力引用只有一套格式：`skill:<id>`、`host_skill:<id>`、`mcp:<scope>:<id>`、
+`mcp:<scope>:<id>#<tool>`，授予可使用 `skill:*`、`host_skill:*`、`mcp:*`。
+`org_capabilities.ref`、`org_roles.capability_grants` 与
+`agent_profiles.service_grants` 共用该格式；不提供 `system:<id>` 等第二套写法。
+MCP Server 级授予覆盖同 Server 的工具级引用；工具级授予可单独挂载该 Server，
+未授予的已登记工具进入运行时的 `disallowedTools`。某类能力从未登记时该类完全
+透传；登记任意一项后该类成为白名单。团队组织不能登记或授予 `host_skill`。
+
+组织修改（成员岗位、岗位 grants、组织能力登记、Profile 的 `run_as` /
+`service_grants`）会在提交前后各停止一次受影响的暖 Runner。受影响集合不按静态
+字段判断，而是对每个候选会话分别用修改前与修改后的 Effective Capability 计算
+`identity_hash`：只有 hash 变化的会话（或其成员身份变得无法解析的会话）会被
+停止，其他角色、无引用能力的工作区与任务不受影响。提交成功但提交后清理失败时
+返回 `503`，响应带 `persisted: true`、`retryable: true`，受影响的队列保持
+fail-closed；重试同一请求即可重新清理并解除。成功响应里的
+`invalidated_runtime_jids` 是本次失效的运行时数量。成员被移除或停用后，其 WebSocket
+会立即断开，后续请求按无权限资源统一返回 `404`。
 
 ## 认证
 
@@ -61,7 +129,9 @@ Public：
 
 ## 工作区、消息和运行控制
 
-- `GET|POST /api/groups`
+- `GET|POST /api/groups`；`GET` 接受可选 `?orgId=`（`getOrgIdForRequest`），
+  只返回该组织内调用者可访问的工作区。组织不可用或调用者已不是成员时返回
+  `404`，客户端应重置为个人组织，不能静默回退到其他组织。
 - `PATCH|DELETE /api/groups/:jid`
 - `PATCH /api/groups/:jid/agent-profile`
 - `POST /api/groups/:jid/stop`
@@ -223,6 +293,31 @@ HTTP 状态为 409；请求不会停止现有 Runner，也不会修改绑定。
 - `GET /api/agent-profiles/:id/prompt-versions`
 - `POST /api/agent-profiles/:id/prompt-versions/:version/restore`
 - `POST /api/agent-profiles/:id/effective-capabilities`
+- `PUT /api/groups/:jid/agents/:agentId/agent-profile`（会话级 AgentProfile 选择）
+
+### 运行身份与组织上限
+
+`POST` / `PATCH` 接受 `run_as`（`service` | `member`，默认 `service`）与
+`service_grants`（能力引用数组，最多 200 项）。`service_grants` 中的非通配引用必须
+是该 Profile 所属组织已登记且启用的能力；`host_skill` 在团队组织被拒绝；
+`run_as=member` 时 `service_grants` 只能为空。
+
+`GET /api/agent-profiles?orgId=` 对没有 `agent.edit` 的岗位返回精简投影：其中包含
+`run_as` 与基础展示字段，供会话级 Profile 选择使用；提示词、运行策略与
+`service_grants` 仍只对编辑者可见。`GET /api/groups/:jid/agents` 的会话行包含
+`created_by` 与 `agent_profile_id`，页面据此展示当前选择并交给后端判定切换权限。
+
+`member` 型 Profile 只能用于会话级选择（`PUT /api/groups/:jid/agents/:agentId/agent-profile`），
+工作区绑定、IM 默认挂载和定时任务都拒绝 `member` 型：工作区没有逐轮 actor，
+定时任务固定使用服务身份。运行时的 actor 来源为：Web/Runtime Session 的创建人；
+IM 私聊的 `org_member_im_identities` 原生发送者；缺失 actor 时本轮拒绝，不回退
+`service`。会话级选择要求会话创建人或工作区 owner，且 Profile 与会话同组织。
+
+生效能力先经过平台层 `resolveEffectiveAgentProfile()`，再与组织登记、岗位授予
+求交集。`POST .../effective-capabilities` 返回的 `preview.org` 包含
+`active`、`managedKinds`、`runAs`、`actorRole`、`blocked[]` 与 `disallowedTools[]`，
+被拦截项在 `skills.entries` / `mcp.entries` 上标注
+`unavailableReason: "org_not_registered" | "not_granted"`。
 
 ### 模型配置续接准入
 
