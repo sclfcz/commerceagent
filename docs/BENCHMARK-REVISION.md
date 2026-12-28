@@ -433,3 +433,82 @@ snake_case、camelCase 和省略输入字段测试全部失败。
 - 输出仅为 `benchmarks/results/langfuse-drafts/` 下 0700/0600 的空白结构草稿；Prompt、业务分类、风险等级、split、期望状态/事实/证据、工具计划和 rubric 均留空。脚本不读取或写入 cases/dev、cases/holdout，不触碰 holdout ledger，不提供自动提升或提交功能。草稿必须由人补全、通过 reference/oracle 自检和变异测试并确认后，才能手动进入回归用例。
 - 本机 Langfuse Compose 的 Web 端口改映射到 `127.0.0.1:3100`，CommerceAgent 保持默认 3000；主系统设置地址同步到 3100，正文上报关闭。所有 Compose 宿主端口保持 loopback 绑定，历史联调 trace 仍为 0。
 - 验证：Langfuse 草稿与 OTel 生命周期专项测试 16 项通过；benchmark typecheck、`make typecheck`、`make build`、`docs:check`、格式检查通过。全量测试沿用 4 workers 和临时权限镜像，358 个测试文件、3197 项通过。先以真实本机 Langfuse 空项目验证 CLI 为 0 observations/0 drafts；随后创建 1 条无正文合成失败 trace 和 1 条数值低分，CLI 产出 1 份骨架草稿，run/turn、终态、低分计数均匹配，traceId 和正文均未落盘。检查到兼容 API 在 `statusMessage`/`comment` 上可返回 null 占位；脚本允许 null/空值并仍拒绝非空内容。合成 trace、score 与输出目录已删除，查询确认剩余合成 observations/scores 均为 0。没有读取真实会话、写入 cases、读取 holdout 或调用外部模型。阶段 4 及之后未开始。
+
+### 评测升级第一步：证据化分层归因（2026-11-01）
+
+- 从第一性原则区分“观察到了什么”和“为什么发生”：固定参考答案与 fixture 重放只能验证已有契约，不能以排除法自动判定 Agent 错误。新 schema v2 默认 `unresolved`，机器保留多项评测风险信号，确认根因必须人工复核。
+- 测量判断复用原始证据的独立 reassess 路径（只读模式），不采信 summary 的运行时标签。缺失、损坏、summary 遗漏、跨尝试、断言/契约漂移或复核期间证据变化均拒绝自动确认；所有检查及安全结果保留，首个失败层仅作症状展示。
+- 新增带 evidenceRevision、内容 hash、JSON Pointer、复核者和理由的人工 sidecar；不覆盖历史结果，公开汇总只输出固定分类与计数并复用身份泄漏检查。Judge 与 Rubric 归因需要对应的已保存证据；归因入口拒绝 holdout，不改变断言、预期答案、重试次数、质量分母或排名。人工可记录已复核但仍未确定，不强迫确认根因。
+- 离线重判 schema v3 同样移除了自动的模型错误/断言修正归因，只记录判定转移。原始 result 的 `business` 字段、当前/归档契约和不可评估检查分别处理，任务变化与检查项变化不混算。
+- 验证：独立工作树锁定依赖安装，格式、文档、全项目及 benchmark 类型检查、构建、diff 检查通过；4 workers 加临时权限 helper 镜像的最终全量测试为 360 个文件、3,243 项通过。中间一轮 3 项原有 Docker 测试超过 5 秒，保留日志，在无并发复评时以相同阈值重跑通过。既有 50 条 dev 离线复评仍为当前契约 43/50 通过，3 条任务判定变化、47 条检查项差异、7 条当前业务失败；没有自动确认 Agent 根因。1,250 个原始文件 hash 保持不变，真实模型调用为 0。
+- 对抗性自审的攻击矩阵、修复证据和保留限制见 [归因升级审查](BENCHMARK-ATTRIBUTION-REVIEW.md)。逐轮证据和 Judge 独立校准仍属后续步骤，没有开始正式模型排名或留出集模型运行。
+
+### 逐轮证据与能力覆盖（2026-11-01）
+
+- 以每轮用户消息前后的 append-only fixture ledger sequence 区间建立 fixture 调用的轮次归属，并独立核对 fixture StreamEvent 的 toolUseId、工具名、调用数量、结果状态、runId 和 turnId；重复工具名不会被错误地逐条猜配。新增测量失败分类 `turn_evidence_mismatch`。旧单轮轨迹可用整次账本作为明确边界；旧多轮轨迹没有已保存轮次区间时拒绝纳入逐轮证据和 Judge 抽样。
+- 重评结果新增私有能力覆盖摘要，报告 Profile 选择的 Skill/MCP 拓扑、fixture MCP 状态、模型可见工具、必需工具组可用性和参数匹配的实际调用数，并区分各轮调用。当前用例没有 Skill/MCP 路由 oracle，因此明确标注未评分；摘要不进入公开报告。
+- Judge 读取 dev 用例且拒绝 holdout case；对多轮样本以最终用户问题/最终回答作为评分对象，同时提供此前固定轮次上下文及逐轮标记的真实工具返回。本轮证据优先于旧轮次状态。私有报告记录因 case 契约或逐轮证据不足而排除的数量。
+- 对抗性自审发现并修复了几项会导致误判的边界：损坏的新格式单轮轨迹曾可能降级走兼容旧格式路径；损坏的超大 ledger 区间可能导致长循环；非 fixture 子 Agent 的工具结果事件可能误伤 fixture 测量门槛；fixture 事件还需要同时绑定本轮 runId 与 turnId。现在损坏/缺失的轮次对象与边界都会拒绝，序号范围受 ledger 长度限制，fixture 事件按 runId/turnId 交叉核对，非 fixture 事件留给工具策略断言。并发同名 MCP 调用不能映射到具体 ledger 行，因此仍只核对轮次区间、名称/次数/状态；可见能力拓扑不等于工具被调用，也不等于有路由 oracle。未执行真实模型或 Judge 请求，未读取、修改或运行 holdout。
+- 验证：`npm run format:changed`、`npm run docs:check`、`make typecheck`、`npm run bench:typecheck`、`make build`、`git diff --check` 通过；逐轮证据、能力覆盖、assessment、Judge 与独立复评相关 5 个测试文件 52 项通过；全量 `make test` 为 363 个文件、3,257 项通过。`bench:selftest` 用当前 checkout 构建的临时 Runner 镜像通过：fixture MCP 已连接、2 次工具调用完成账本复核、独立重评与公开泄漏检查通过；代码围栏判为测量有效但格式失败、上游 503 判为测量失败、注入断言通过且无写操作。第一次自检误用了旧镜像并因身份 helper 缺失失败，已保留诊断后改用当前源码镜像重跑通过；临时镜像标签和失败 artifacts 已清理并恢复原本默认镜像标签。没有真实模型/Judge 调用，也没有读取、修改或运行 holdout。
+
+### 独立 Judge 验证集前置检查（2026-11-01）
+
+- 新增 `bench:judge-validation-preflight`：只接受 dev 源 run，按 case 去重，排除历史 dev Judge 报告和人工盲标包已用 case，并统计仍可用的自然内容失败。目标是至少 20 个不同的合格 dev case、至少一个自然内容失败，实质性内容失败占至少 30%；合成错误最多占 30%，不能让合成样本替代所有自然失败。preflight 只写私有计数报告，不生成标签、不调用 Judge。
+- 本机 dev 历史去重显示，曾被 Judge 使用的 case 有 40 个。对 2026-10-13 的 50 尝试 dev run，50 条在旧 summary 中标为 eligible，但逐轮复核拒绝了 3 条缺少可验证边界的旧多轮轨迹；按 case 去重并排除历史 Judge case 后只有 9 个有效新 case，且没有自然实质性失败。20 条目标样本至少需要 20 个不同 fresh case 和 1 个自然内容失败，故当前还缺 11 个 fresh case 和 1 个自然失败，readiness=false；未生成盲标包，未调用模型或 Judge。
+- 先期目录盘点曾解析本地 summary 以辨别 split，但没有打开 holdout 的 cases、traces、fixture ledger 或回复。正式 preflight 已改为先读 run metadata：holdout 只检查 split 字段后跳过，不解析其 summary 或 Judge artifacts。回归测试以无效 JSON 作为 holdout 报告内容，证明脚本不会打开该文件。
+- preflight 测试覆盖 30% synthetic cap、自然失败最低数、fresh case 去重、跨 dev 执行历史排除及 holdout 文件跳过；实际旧 run 检查结果保存在被 Git 忽略的 `benchmarks/results/<run-id>/judge/validation-preflight.*.private.json`。此结果不能用于 Judge 校准或模型排名；下一步需要至少 20 个新的、测量有效的 dev case 和至少一个自然内容失败，之后再盲标并评估 Judge。
+- 验证：preflight 初版的全量门槛为 364 个文件、3,263 项通过；最终缺口计数调整后，preflight 专项 6 项、benchmark 类型检查、格式、文档和 diff 检查通过。没有因用户“先不测试”的要求重跑全量构建/测试，也没有执行任何外部模型/Judge 调用。私有 preflight 报告只含运行编号、hash、case 计数和 readiness 计数，不含回答内容、候选身份或 endpoint。
+
+### 分层交付与门禁复核（2026-11-03）
+
+- 基于 `f7853ab` 的六提交基线，在独立 `codex/benchmark-layered-eval` 工作树继续；原工作树及个人 `.gitignore`、`CLAUDE.md` 修改保留，选型规则未改。本轮只做现有实现验证与缺陷修复。
+- 代码验证：共享完整多轮评审包、packet/source/独立结果/Rubric 内容 hash、正式资格与诊断评分分离、领域六层状态、dev 路由 oracle、同样本评测器修正闭环。自审修正了“加载 Skill 等于实际路由”和“旧回答重评等于 Agent 修复”的过度结论；无 Skill 调用证据不评分，Agent 行为修复保持 open。
+- 离线模型验证：使用当前源码构建的临时 Runner 和本地假 Anthropic Messages 服务；实际结果与范围记录在 `BENCHMARK-LAYERED-VALIDATION.md`。不读取真实 holdout 定义；全量测试中会读取定义的文件明确排除。
+- Judge 验证：仅合成/本地测试，无真实 Judge 调用、无新人工校准，不宣称 Judge 获得排名资格。
+- 线上验证：无线上调用或效果验证；Langfuse 仍是受控元数据草稿入口，不自动提升为空白正式用例。
+
+### 最终离线验收与当前口径同步（2026-11-04）
+
+- 当前已独立验收机制版本为 `64133fe53d723697a0afec973764b49108be524a`，替代仅按 `130cb970` 安排工作的旧状态。原五项发现的提交、反例和实际运行对应见[分层验收记录](BENCHMARK-LAYERED-VALIDATION.md#当前基线与独立验收2026-11-04)：R1–R4 关闭，R5 非阻塞延期。累计机制范围为 16 文件、2581 行新增、94 行删除。
+- 代码验证：最终实现者自测 13 文件/171 项、24.90 秒，与外部独立验收 13 文件/171 项、29.33 秒分别保留，均 0 失败/跳过；不合并计数，不声称全量 make test。外部独立原日志及追加回执已归档并校验 SHA-256；原待验收 delivery.json 未覆盖。必要工程检查通过，构建的 Node 弃用与前端 chunk size 警告如实保留。
+- 文档验证：当前操作说明明确已有 dev 路由 oracle、Skill 缺实际选择证据不评分；候选不强制三个；Profile 禁用 Skills，fixture 写工具仅对 write-operation 用例开放。修正旧 template、preflight 只计数/只读、prompt 不提供事实字段名及历史运行可直接用于当前校准等过时表述。历史章节保留日期与范围。
+- 离线模型验证：保留历史假模型/fixture E2E，不将其描述为本次新执行；本次无机制代码变更，只核对文档与已有验收证据，不重复无关测试。
+- Judge 验证：仅完成准备；旧契约与来源不再合格，当前正式可选样本为 0，40 个 case 已用、10 个未用，未生成合格盲标包/未发请求。跨工作树历史范围、人工盲标、配置和费用均待解决，不能宣称真实资格。
+- 线上验证：未启动生产回流完整实例、业务效果或 Agent 修复后新执行。Skill 事件采集、六层语义标注、真实校准与实际 holdout 另行授权，不因本次验收自动放行。选型规则、原工作树 .gitignore/CLAUDE.md 与个人材料未改。
+
+### Agent 修复后新执行闭环（2026-11-05，待独立复核）
+
+- 基于 `eda6cc80` 新建隔离 `codex/benchmark-behavior-rerun`，保留已验收 `64133fe`。沿用执行器/独立复评，不移除旧 regrade 的模块保护，新增计划、单次完整矩阵登记、实际身份/版本/来源绑定和独立人工关闭报告。
+- 代码验证：原 13 文件与新闭环反例一次集中运行，14 文件/199 项通过，0 失败/跳过、51.69 秒；未修改超时、断言或选型规则。模拟状态明确 `simulated_resolved`，真实改善字段保持 false；原失败和历史回执不可变。详细命令与局限见[本阶段验证记录](BENCHMARK-LAYERED-VALIDATION.md#agent-修复后新执行闭环验证记录2026-11-05待独立复核)。
+- 离线模型验证：此前 Docker 暂停的阻塞记录保留；用户恢复后从当前源码构建专用镜像，首次完整 Container/API/SDK/fixture/独立复评/行为验证与报告集成通过（24 次本地假请求，原失败保留，目标及回归各 2 次共 4 次新执行全部测量/业务通过）。签名、原始证据 hash、新执行身份与实际修复配置另行复核；模拟关闭与真实行为字段分开。源码与已通过 14 文件/199 项回归一致，没有重复该套件。提交后仅作为待独立复核交付，不宣称真实改善或阶段已独立验收。
+- Judge/线上验证：没有真实 Judge、Provider、生产回流或业务效果验证；未读取实际 holdout。Skill 事件、真实校准和 R5 优化不在本轮。
+
+### 行为闭环 R1–R3 修正（2026-11-05，基线 f840347，待独立复核）
+
+- 代码：控制器持久登记/原子消费固定槽位；provider 和底层入口校验签名 launch 及实际镜像；关闭保存带 hash 的人工引用/快照并支持无参数重新核验。保持旧 regrade 边界与模拟/真实隔离，不扩展功能。
+- 离线回归：最新集中 15 文件、213 通过/2 个原 5000ms 超时、0 跳过，141.81 秒、exit=1；没有全绿结论，不反复重跑、不放宽阈值。首次失败、沙箱 EPERM 与阶段诊断分别保留，资源原因尚未证明。
+- 离线集成：当前机制源码完整 Container/本地假模型链路 exit=0，21 次本机请求、4/4 新尝试有效且通过；无参数 verify/status/report 保持模拟关闭，真实行为改善 false。镜像与签名/hash 审计通过，详见[修正记录](BENCHMARK-LAYERED-VALIDATION.md#行为闭环-r1r3-定向修正2026-11-05基线-f840347待独立复核)。
+- Judge/线上：无真实调用、无实际 holdout；R5 延期，不改选型规则。当前集中超时缺口保留，提交冻结等待独立复核。
+
+### provider 归属/完成语义与两项超时收尾（2026-11-05，待独立复核）
+
+- 基于冻结 02625ab，仅修正准入调用写权限、被拒绝重入的证据/序列隔离，以及资源清理/结果/finish 的结束一致性。候选中间结果与最终完成分离，第一失败诊断保留；晚期异常追加 interruption，不编辑已签名证明。完整 trace 的独立复评也校验 interruption。
+- 定位：实际阶段记录显示 fixture/计划/attach 和多次复评挤在 5000ms 主体；仅调整两项测试的全新 fixture 准备边界，所有场景/断言、hook 与主体原限额保留，无生产缓存或 R5 优化。日志、首次失败与修正均保留。
+- 代码验证：最终同组 16 文件/222 项一次通过，0 失败/跳过，82.83 秒，原 215 场景全保留并加 5 项 provider 反例和 2 项既有 interruption 回归；不是完整 make test。
+- 离线集成：当前源码 Container/本地假模型闭环 exit=0，30 次本机请求，4/4 新执行有效且业务通过；无参数 verify/status/report 保持模拟关闭，真实行为字段 false。签名/hash 与镜像上下文审计通过，详情见[收尾验证](BENCHMARK-LAYERED-VALIDATION.md#provider-写入归属与集中超时收尾2026-11-05基线-02625ab待独立复核)。
+- Judge/线上：无真实调用、无实际 holdout；个人材料及选型规则不变，R5 延期。提交后冻结等待独立复核。
+
+### 二次持久化故障保护（2026-11-05，基线 e79784d，待独立复核）
+
+- 仅修复已准入 attempt 异常恢复：失败结果、interruption、序列及控制器登记独立保护，保留/重抛首个执行或完成异常；二次故障以安全步骤/码返回，不替换首因。最小控制器中断绑定准入 start，不要求运行输出可读写；旧 finish 不编辑，中断优先、槽位不释放。独立复评验签消费控制器中断，并以单独 hash 绑定，保留原运行目录路径保护。
+- 代码验证：新增 7 项组合故障/直接重抛反例，原 222 项全部保留，最终 16 文件/229 项同组通过（0 失败/跳过，97.43 秒、exit=0）。自审前的 229 项及局部 19 项结果分别保留，不混合计数；不运行无关大套件，不宣称完整 make test 通过。
+- 离线集成：相同最终源码完整 Container/本地假模型通过，27 次本机请求、4/4 新执行有效且业务通过，原失败保留；无参数 verify/status/report 保持模拟关闭，真实行为字段 false。签名/hash、policyRevision 及镜像上下文审计通过，详细证据和边界见[本轮验证](BENCHMARK-LAYERED-VALIDATION.md#二次持久化故障定向收尾2026-11-05基线-e79784d待独立复核)。
+- 明确全部存储或签名材料不可用时不保证落盘，调用方仍失败、证据门禁不放宽；R5、真实 Judge/模型、线上及实际 holdout 均未启动。只做实现者自审，交回独立复核。
+
+### 行为修复后新执行闭环离线机制验收收口（2026-11-05）
+
+- 机制验收 SHA：`d4b6ef83542a10baa11233062b8d0d4866bd7ebe`。项目方确认本轮只读独立复核通过，组合故障 P2 关闭，行为修复后新执行闭环按离线机制范围验收。此次仅更新现有文档及本机追加回执，文档提交 SHA 与机制 SHA 分开记录，历史待验收回执不覆盖。
+- 实施方已有验证：16 文件、229 项通过、0 失败/跳过、97.43 秒；完整 Container 本地假模型闭环为 27 次本机请求、136.509 秒、4/4 新执行有效且业务通过。保持原日志/来源 hash，不与历史或独立检查相加，不表述为完整 make test。
+- 独立复核：冻结代码审查、定向文件／签名／故障注入检查，结论由项目方本次通知确认；不是完整套件或 Container 重跑，不沿用实施方计数冒充独立结果。实施者自审也不改名为独立复核。
+- 当前边界：模拟关闭、agentBehaviorRepairVerified=false、受信本地控制器；所有存储或签名材料不可用时不保证落盘，调用方仍失败。真实 Provider、Judge、语义标注、Skill 路由、线上效果、实际 holdout 未验证，R5 延期。历史真实调用只证明其当时测量范围。
+- 本轮只做文档、格式与 diff 检查，不重跑机制套件、Container、类型或构建；不推送、不合并，不调用真实模型/Judge、不访问实际 holdout，不改选型规则及个人材料。详细分界见[当前验收记录](BENCHMARK-LAYERED-VALIDATION.md#行为修复后新执行闭环当前离线机制验收2026-11-05)。

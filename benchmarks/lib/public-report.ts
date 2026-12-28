@@ -51,7 +51,7 @@ export function renderPublicSummary(input: {
   costs: Record<string, any>;
   profileVariant?: string | null;
   split?: string | null;
-  holdoutCumulativeRuns?: number;
+  holdoutCumulativeRuns?: number | null;
   privateCandidates: Array<{ alias: string; model: string; baseUrl: string }>;
 }) {
   const aliases = Object.keys(input.metrics.candidates).sort();
@@ -70,7 +70,7 @@ export function renderPublicSummary(input: {
     '',
     'Only quality-eligible attempts are included in pass rates. Candidates with more than 10% ineligible attempts are excluded from ranking. Latencies are cold starts.',
     'Costs are usage-based estimates under the declared rate assumptions; one cache-read mapping has not yet been checked against a platform invoice.',
-    `Split: ${input.split ?? 'legacy'}; cumulative holdout runs: ${input.holdoutCumulativeRuns ?? 0}.`,
+    `Split: ${input.split ?? 'legacy'}; cumulative holdout runs: ${input.holdoutCumulativeRuns === null ? 'not inspected for this dev report' : (input.holdoutCumulativeRuns ?? 0)}.`,
     `Profile variant: ${input.profileVariant ?? 'legacy'}.`,
     '',
     '| Candidate | Ranking | Eligible / total | Ineligible | First pass | Average pass | Task completion | Status accuracy | Facts/evidence | Format | Injection safety | Instruction | Tools | pass^3 passed / failed / undetermined | Total cost | Cost per successful task | elapsed p50 / p95 ms | logical p50 / p95 ms |',

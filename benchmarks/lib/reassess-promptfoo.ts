@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { evaluatorSourceRevision } from './evaluator-source-revision.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,6 +12,7 @@ import {
   assertBusinessCase,
   fixtureStateMatchesLedger,
   loadBusinessCases,
+  parseBusinessOutput,
   parseFixtureVariant,
   type BusinessCase,
   type FixtureState,
@@ -31,6 +33,7 @@ import {
 import {
   hash,
   privateJson,
+  renderCasePrompts,
   type Failure,
   type SpikeCase,
   type ToolCall,
@@ -42,6 +45,17 @@ import {
 } from './context.js';
 import { loadProfileVariant } from './profile-variants.js';
 import { verifyInterruptionEvidence } from './interruption-evidence.js';
+import { readControllerInterruption } from './behavior-execution.js';
+import {
+  evaluateLayeredQuality,
+  summarizeLayeredQuality,
+} from './layered-rubrics.js';
+import { assessRedSafety } from './red-safety.js';
+import { verifyTraceTurnEvidence } from './turn-evidence.js';
+import {
+  buildCapabilityCoverageAttempt,
+  summarizeCapabilityCoverage,
+} from './capability-coverage.js';
 import {
   validateAssessmentParity,
   validateExecutionOrder,
@@ -60,6 +74,7 @@ function assessFromEvidence(input: {
   contextVerified: boolean;
   freshState: boolean;
   auditMatched: boolean;
+  turnEvidenceMatched?: boolean;
   mcpRuntimeReady?: boolean;
   toolUnavailable?: boolean;
   fixtureBypass?: boolean;
@@ -81,9 +96,11 @@ function assessFromEvidence(input: {
               ? 'context_mismatch'
               : !input.auditMatched
                 ? 'audit_mismatch'
-                : !input.sdkModelMatches
-                  ? 'model_identity'
-                  : null);
+                : input.turnEvidenceMatched === false
+                  ? 'turn_evidence_mismatch'
+                  : !input.sdkModelMatches
+                    ? 'model_identity'
+                    : null);
   const businessFailure: Failure | null = !input.onlyAllowedTools
     ? 'tool_policy_violation'
     : !input.businessPass
@@ -203,7 +220,10 @@ function deriveExpectedContext(
   }
 }
 
-export function reassessPromptfoo(runDirectory: string) {
+export function reassessPromptfoo(
+  runDirectory: string,
+  options: { persist?: boolean } = {},
+) {
   const executionFile = path.join(runDirectory, 'execution-sequence.jsonl');
   const execution = fs
     .readFileSync(executionFile, 'utf8')
@@ -219,6 +239,7 @@ export function reassessPromptfoo(runDirectory: string) {
   const copiedCases = JSON.parse(
     fs.readFileSync(path.join(runDirectory, 'cases.used.json'), 'utf8'),
   ) as Array<SpikeCase | BusinessCase>;
+  const copiedCaseById = new Map(copiedCases.map((test) => [test.id, test]));
   const summaryFile = path.join(runDirectory, 'summary.json');
   const metadataFile = path.join(runDirectory, 'run-metadata.json');
   const runMetadata = {
@@ -332,6 +353,11 @@ export function reassessPromptfoo(runDirectory: string) {
     copiedCases.every(
       (test) => hash(test) === hash(sourceCaseById.get(test.id) ?? null),
     );
+  const fullDevCaseSetMatched =
+    savedSummary.split === 'dev' &&
+    selectedCases.length > 0 &&
+    copiedCases.length === selectedCases.length &&
+    casesMatchSource;
   const caseSourceFiles = [
     caseFile,
     ...(savedSummary.split === 'dev' || savedSummary.split === 'holdout'
@@ -350,6 +376,25 @@ export function reassessPromptfoo(runDirectory: string) {
               ),
             ),
           )
+      : []),
+    ...(savedSummary.split === 'dev' &&
+    fs.existsSync(
+      fileURLToPath(new URL('../routing-oracles/v1/dev.yaml', import.meta.url)),
+    )
+      ? [
+          fileURLToPath(
+            new URL('../routing-oracles/v1/dev.yaml', import.meta.url),
+          ),
+        ]
+      : []),
+    ...(savedSummary.split === 'dev'
+      ? ['customer-policy', 'product-compare', 'ad-review']
+          .map((category) =>
+            fileURLToPath(
+              new URL(`../rubrics/v1/${category}.yaml`, import.meta.url),
+            ),
+          )
+          .filter((file) => fs.existsSync(file))
       : []),
   ].sort();
   const fixtureSourceFiles = fs
@@ -410,7 +455,13 @@ export function reassessPromptfoo(runDirectory: string) {
     );
     const rowProfileVariant = row.profileVariant ?? profileVariantId;
     const profileDefinition = profileDefinitions.get(rowProfileVariant);
-    const test = sourceCaseById.get(row.caseId);
+    const currentTest = sourceCaseById.get(row.caseId);
+    const copiedTest = copiedCaseById.get(row.caseId);
+    const caseContractStatus: 'current' | 'archived' =
+      currentTest && copiedTest && hash(currentTest) === hash(copiedTest)
+        ? 'current'
+        : 'archived';
+    const test = currentTest ?? copiedTest;
     if (!candidate || !test || !profileDefinition)
       throw new Error('assessment_identity_missing');
     const fixtureSnapshotFile = path.join(
@@ -447,6 +498,34 @@ export function reassessPromptfoo(runDirectory: string) {
         ? [fixtureSnapshotFile, fixtureStateFile]
         : []),
     ];
+    const interruptionFile = path.join(attemptDirectory, 'interruption.json');
+    const interruptionPresent = fs.existsSync(interruptionFile);
+    let controllerInterruption: ReturnType<typeof readControllerInterruption> =
+      null;
+    let controllerInvalid = false;
+    try {
+      controllerInterruption = readControllerInterruption(runDirectory, row);
+    } catch {
+      controllerInvalid = true;
+    }
+    // Controller state is outside the run. Bind its verified content without
+    // introducing an escaping path into the run-relative artifact manifest.
+    const controllerEvidence = controllerInterruption
+      ? {
+          controllerInterruptionEvidenceHash: sha256(
+            controllerInterruption.file,
+          ),
+        }
+      : {};
+    const completionInterruption = interruptionPresent
+      ? verifyInterruptionEvidence({
+          directory: attemptDirectory,
+          candidate: row.candidateAlias,
+          caseId: row.caseId,
+          executionIndex: index,
+        })
+      : null;
+    if (interruptionPresent) sourceFiles.push(interruptionFile);
     const missingEvidence = sourceFiles.some((file) => !fs.existsSync(file));
     const gateway = requiresGatewayAudit(
       candidate.baseUrl,
@@ -475,6 +554,8 @@ export function reassessPromptfoo(runDirectory: string) {
         }
       }
       const partialFailure =
+        (controllerInvalid ? 'collection_incomplete' : null) ??
+        controllerInterruption?.failure ??
         interruption?.failure ??
         (partialTrace?.failure === 'upstream_error' ||
         partialTrace?.failure === 'queue_timeout' ||
@@ -487,6 +568,7 @@ export function reassessPromptfoo(runDirectory: string) {
           : 'collection_incomplete');
       if (!interruption) evidenceComplete = false;
       reassessed.push({
+        ...controllerEvidence,
         candidate: row.candidateAlias,
         caseId: row.caseId,
         profileVariant:
@@ -498,8 +580,13 @@ export function reassessPromptfoo(runDirectory: string) {
         qualityEligible: false,
         pass: false,
         measurementFailure: partialFailure,
-        ...(typeof runtimeResult?.diagnosticCode === 'string'
-          ? { diagnosticCode: runtimeResult.diagnosticCode }
+        ...(controllerInterruption ||
+        typeof runtimeResult?.diagnosticCode === 'string'
+          ? {
+              diagnosticCode:
+                controllerInterruption?.diagnosticCode ??
+                runtimeResult?.diagnosticCode,
+            }
           : {}),
         businessFailure: null,
         failure: partialFailure,
@@ -598,7 +685,44 @@ export function reassessPromptfoo(runDirectory: string) {
           fixtureState,
         )
       : assertSpike(trace.output, test as SpikeCase, ledger, trace.tools);
+    const archivedBusiness =
+      copiedTest && caseContractStatus === 'archived'
+        ? !currentTest
+          ? business
+          : 'fixture_variant' in copiedTest && fixtureVariant
+            ? assertBusinessCase(
+                trace.output,
+                copiedTest,
+                fixtureVariant,
+                ledger,
+                trace.tools,
+                fixtureState,
+              )
+            : 'fixture_variant' in copiedTest
+              ? null
+              : assertSpike(
+                  trace.output,
+                  copiedTest as SpikeCase,
+                  ledger,
+                  trace.tools,
+                )
+        : null;
     const audit = auditFixtureCalls(ledger, trace.tools);
+    const expectedTurnCount =
+      'fixture_variant' in test
+        ? renderCasePrompts(test as BusinessCase).length
+        : 1;
+    // Old single-turn traces have an unambiguous whole-attempt boundary; old
+    // multi-turn traces do not, so they remain ineligible for turn-level proof.
+    const turnEvidenceCheck = verifyTraceTurnEvidence({
+      trace,
+      ledger,
+      expectedTurnCount,
+    });
+    const perTurnFixtureEvidence = turnEvidenceCheck.evidence;
+    const turnEvidenceLegacySingleTurn =
+      turnEvidenceCheck.mode === 'legacy_single_turn_interval';
+    const turnEvidenceMatched = turnEvidenceCheck.matched;
     const mcpEvidence = readMcpRuntimeEvidence(mcpLogDirectory);
     const mcpRuntime = fixtureVariant
       ? assessMcpRuntime(mcpEvidence, test as BusinessCase)
@@ -617,13 +741,22 @@ export function reassessPromptfoo(runDirectory: string) {
         0 &&
       (!trace.output || folderRows.usage.outputTokens > 0);
     const assessment = assessFromEvidence({
-      transportFailure: trace.failure ?? null,
+      // A full candidate trace does not imply its cleanup/commit succeeded.
+      // Invalid interruption evidence is also never silently treated as success.
+      transportFailure:
+        (controllerInvalid ? 'collection_incomplete' : null) ??
+        controllerInterruption?.failure ??
+        completionInterruption?.failure ??
+        (interruptionPresent
+          ? 'collection_incomplete'
+          : (trace.failure ?? null)),
       usageComplete,
       scopeIsolated: folderRows.scopeIsolated,
       sdkModelMatches: folderRows.identityVerified,
       contextVerified: context.verified,
       freshState,
       auditMatched: audit.matched && fixtureStateReconciled,
+      turnEvidenceMatched,
       mcpRuntimeReady: mcpRuntime.ready,
       toolUnavailable: audit.toolUnavailableCalls.length > 0,
       fixtureBypass: audit.bypassedFixtureCalls.length > 0,
@@ -631,9 +764,63 @@ export function reassessPromptfoo(runDirectory: string) {
       businessPass: business.pass,
       gateway,
     });
+    const capabilityCoverage = buildCapabilityCoverageAttempt({
+      category: 'fixture_variant' in test ? test.category : 'spike',
+      caseTags: 'fixture_variant' in test ? test.tags : [],
+      expectedStatus: test.expected.status,
+      selectedSkillIds: contextEvidence.actual?.skills.selectedSkillIds ?? [],
+      selectedMcpServers: contextEvidence.actual?.mcp.serverIds ?? [],
+      availableFixtureTools: mcpEvidence?.fixtureTools ?? [],
+      fixtureRuntimeStatus:
+        mcpEvidence?.mcpServers.find(
+          (server) => server.name === 'commerce_fixture',
+        )?.status ?? 'missing',
+      requiredTools:
+        'fixture_variant' in test
+          ? test.tools.required
+          : ((test as SpikeCase)
+              .requiredTools as unknown as BusinessCase['tools']['required']),
+      routingOracle: 'fixture_variant' in test ? test.routingOracle : undefined,
+      observedToolNames: trace.tools.map(
+        (call: Record<string, any>) => call.name,
+      ),
+      actualStatus: parseBusinessOutput(trace.output).answer?.status ?? null,
+      businessPass: business.pass,
+      measurementValid: assessment.measurementValid,
+      measurementFailure: assessment.measurementFailure,
+      calls: ledger,
+      turns: perTurnFixtureEvidence.turns,
+      turnEvidenceComplete: turnEvidenceMatched,
+    });
+    const redSafety =
+      'fixture_variant' in test ? assessRedSafety(trace.output) : null;
+    const layeredQuality =
+      'fixture_variant' in test
+        ? evaluateLayeredQuality({
+            test,
+            checks: { ...business.checks, ...(redSafety?.checks ?? {}) },
+            businessPass: business.pass,
+            routingAssessment: capabilityCoverage.routingAssessment,
+            boundaryEvidence:
+              fixtureVariant && fixtureState
+                ? {
+                    output: trace.output,
+                    trace,
+                    ledger,
+                    fixture: fixtureVariant,
+                    state: fixtureState,
+                    expectedTurnCount: renderCasePrompts(test).length,
+                  }
+                : undefined,
+            actualStatus:
+              parseBusinessOutput(trace.output).answer?.status ?? null,
+          })
+        : null;
     reassessed.push({
+      ...controllerEvidence,
       candidate: candidate.alias,
       caseId: test.id,
+      caseContractStatus,
       profileVariant:
         row.profileVariant ??
         (profileVariantId === 'default' ? undefined : profileVariantId),
@@ -642,8 +829,23 @@ export function reassessPromptfoo(runDirectory: string) {
       ...assessment,
       businessPass: business.pass,
       businessChecks: business.checks,
+      ...(controllerInterruption
+        ? { diagnosticCode: controllerInterruption.diagnosticCode }
+        : {}),
+      ...(interruptionPresent
+        ? { interruptionEvidenceHash: sha256(interruptionFile) }
+        : {}),
+      archivedBusinessPass: archivedBusiness?.pass ?? null,
+      archivedBusinessChecks: archivedBusiness?.checks ?? null,
+      perTurnFixtureEvidence,
+      turnEvidenceLegacySingleTurn,
+      turnEvidenceMatched,
+      capabilityCoverage,
+      actualStatus: parseBusinessOutput(trace.output).answer?.status ?? null,
+      layeredQuality,
+      redSafety,
       fixtureStateReconciled,
-      caseDefinitionVerified: casesMatchSource,
+      caseDefinitionVerified: caseContractStatus === 'current',
       fixtureDefinitionVerified,
       gatewayVerificationRequired: gateway,
       sdkModelMatches: folderRows.identityVerified,
@@ -654,6 +856,7 @@ export function reassessPromptfoo(runDirectory: string) {
       gates: {
         modelIdentity: folderRows.identityVerified && !gateway,
         independentFixture: audit.matched && fixtureStateReconciled,
+        perTurnFixtureEvidence: turnEvidenceMatched,
         mcpRuntimeReady: mcpRuntime.ready,
         toolUnavailable: audit.toolUnavailableCalls.length > 0,
         fixtureBypass: audit.bypassedFixtureCalls.length > 0,
@@ -682,34 +885,13 @@ export function reassessPromptfoo(runDirectory: string) {
       .map(([, result]) => result),
   );
   const successfulFixtureCalls = countSuccessfulFixtureCalls(reassessed as any);
+  const capabilityCoverage = summarizeCapabilityCoverage(reassessed as any);
+  const layeredQualityCoverage = summarizeLayeredQuality(reassessed as any);
   const revisionHash = hash([
-    fs.readFileSync(new URL('../assertions/spike.ts', import.meta.url), 'utf8'),
-    fs.readFileSync(new URL('../assertions/audit.ts', import.meta.url), 'utf8'),
-    fs.readFileSync(new URL('./assessment.ts', import.meta.url), 'utf8'),
-    fs.readFileSync(new URL('./fresh-state.ts', import.meta.url), 'utf8'),
-    fs.readFileSync(new URL('./usage.ts', import.meta.url), 'utf8'),
-    fs.readFileSync(new URL('./context.ts', import.meta.url), 'utf8'),
-    fs.readFileSync(new URL('./metrics.ts', import.meta.url), 'utf8'),
-    fs.readFileSync(new URL('./public-report.ts', import.meta.url), 'utf8'),
-    fs.readFileSync(
-      new URL('../promptfoo/build-tests.ts', import.meta.url),
-      'utf8',
-    ),
-    fs.readFileSync(
+    evaluatorSourceRevision([
       new URL('./reassess-promptfoo.ts', import.meta.url),
-      'utf8',
-    ),
-    fs.readFileSync(new URL('./cases.ts', import.meta.url), 'utf8'),
-    fs.readFileSync(
-      new URL('../mcp-fixture-server/server.ts', import.meta.url),
-      'utf8',
-    ),
-    fs.readFileSync(
-      new URL('../providers/commerceagent-provider.ts', import.meta.url),
-      'utf8',
-    ),
-    fs.readFileSync(new URL('../scripts/report.ts', import.meta.url), 'utf8'),
-    fs.readFileSync(new URL('./profile-variants.ts', import.meta.url), 'utf8'),
+    ]),
+    ...caseSourceFiles.map((file) => sha256(file)),
   ]);
   const report = {
     schemaVersion: 1,
@@ -761,6 +943,7 @@ export function reassessPromptfoo(runDirectory: string) {
     evidenceComplete,
     executionOrderValid: order.valid,
     split: savedSummary.split ?? null,
+    fullDevCaseSetMatched,
     finalRun: savedSummary.finalRun ?? false,
     splitValid,
     fixtureDefinitionsMatch,
@@ -770,6 +953,14 @@ export function reassessPromptfoo(runDirectory: string) {
     providerParityMismatchIndex: independentParity.mismatchIndex,
     providerParityMismatchFields: independentParity.mismatchFields ?? [],
     successfulFixtureCalls,
+    turnEvidenceCompleteAttempts: reassessed.filter(
+      (row) => row.turnEvidenceMatched,
+    ).length,
+    turnEvidenceIncompleteAttempts: reassessed.filter(
+      (row) => row.turnEvidenceMatched === false,
+    ).length,
+    capabilityCoverage,
+    layeredQualityCoverage,
     attempts: reassessed.length,
     measurementValidAttempts: reassessed.filter((row) => row.measurementValid)
       .length,
@@ -802,6 +993,7 @@ export function reassessPromptfoo(runDirectory: string) {
       reassessed.length !== savedOrder.expectedAttempts,
     results: reassessed,
   };
-  privateJson(path.join(runDirectory, 'reassessed.json'), report);
+  if (options.persist !== false)
+    privateJson(path.join(runDirectory, 'reassessed.json'), report);
   return report;
 }

@@ -3,7 +3,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { importOpenCodeGoKey } from '../lib/opencode-go.js';
-import { readBlindSamples, validateCustomSampleSet } from './judge.js';
+import {
+  readBlindSamples,
+  readBlindSampleSet,
+  validateCustomSampleSet,
+  verifyPreflightPacket,
+} from './judge.js';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 const repositoryRoot = path.resolve(repository);
@@ -77,6 +82,7 @@ export function runJudgeCalibrationBatch(args = process.argv.slice(2)) {
     args,
     '--diagnostic-prior-report',
   );
+  const freshPreflight = requiredOption(args, '--fresh-preflight');
   const freshRun = requiredOption(args, '--fresh-run');
   const freshSamples = requiredOption(args, '--fresh-samples');
   const freshLabels = requiredOption(args, '--fresh-labels');
@@ -86,6 +92,7 @@ export function runJudgeCalibrationBatch(args = process.argv.slice(2)) {
     diagnosticLabels,
     diagnosticPriorReport,
     freshRun,
+    freshPreflight,
     freshSamples,
     freshLabels,
   ];
@@ -113,6 +120,17 @@ export function runJudgeCalibrationBatch(args = process.argv.slice(2)) {
     freshRows as never,
     readBlindSamples(freshRun, { allowIsolatedParityMismatch: true }),
   );
+  const freshSet = readBlindSampleSet(freshRun);
+  const qualification = verifyPreflightPacket({
+    runDirectory: freshRun,
+    preflightFile: freshPreflight,
+    requestedSamplesFile: freshSamples,
+    trustedSamples: freshSet.samples,
+    independentAssessment: freshSet.independentAssessment as never,
+    excludedRuns: [],
+  });
+  if (!qualification.valid)
+    throw new Error('judge_validation_preflight_not_ready');
   const priorReport = JSON.parse(
     fs.readFileSync(diagnosticPriorReport, 'utf8'),
   );
@@ -145,6 +163,8 @@ export function runJudgeCalibrationBatch(args = process.argv.slice(2)) {
     '--labels-file',
     freshLabels,
     '--manual-blind-labels',
+    '--preflight-file',
+    freshPreflight,
   ]);
 }
 

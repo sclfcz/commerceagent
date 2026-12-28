@@ -1,8 +1,24 @@
+import {
+  type AttemptInvocation,
+  diagnosticCode,
+  failedAttemptResult,
+  readCandidateResult,
+} from './attempt-outcome.js';
+import {
+  beginBehaviorAttempt,
+  finishBehaviorAttempt,
+  interruptBehaviorAttempt,
+  type BehaviorLaunch,
+  behaviorRunRegistered,
+} from './behavior-execution.js';
+import { candidateIdentity } from './behavior-evidence.js';
 import { auditFixtureCalls } from '../assertions/audit.js';
 import { assertSpike } from '../assertions/spike.js';
 import {
   assertBusinessCase,
   fixtureStateMatchesLedger,
+  parseBusinessOutput,
+  type ToolRequirement,
   parseFixtureVariant,
   type BusinessCase,
 } from './cases.js';
@@ -23,7 +39,15 @@ import {
   type SpikeCase,
 } from './contracts.js';
 import { startFixtureServer } from '../mcp-fixture-server/server.js';
-import { observeTurn } from '../providers/commerceagent-provider.js';
+import {
+  observeTurn,
+  type TurnObservation,
+} from '../providers/commerceagent-provider.js';
+import {
+  buildFixtureTurnEvidence,
+  verifyTraceTurnEvidence,
+} from './turn-evidence.js';
+import { buildCapabilityCoverageAttempt } from './capability-coverage.js';
 import { readUsage } from './usage.js';
 import {
   profilePromptHashes,
@@ -109,6 +133,7 @@ export interface AttemptContext {
   timeoutMs: number;
   expectedRuntimeSourceHash: string;
   freshStates: FreshStateTracker;
+  behaviorLaunch?: BehaviorLaunch;
 }
 
 export function createAttemptContext(
@@ -142,9 +167,126 @@ export async function attempt(
     profile: Record<string, any>;
     definitionHash: string;
   },
+  invocation: AttemptInvocation = { owned: false },
+) {
+  let owned = false;
+  let acquiredStart: ReturnType<typeof beginBehaviorAttempt> | undefined;
+  invocation.owned = false;
+  delete invocation.result;
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  if (!context.behaviorLaunch && behaviorRunRegistered(path.dirname(directory)))
+    throw new Error('behavior_launch_missing');
+  // Only successful admission grants write authority: rejected calls have no
+  // authority to read/write the other attempt's evidence or execution sequence.
+  try {
+    if (context.behaviorLaunch) {
+      beginBehaviorAttempt(
+        context.behaviorLaunch,
+        directory,
+        {
+          caseId: test.id,
+          repetition,
+          candidateHash: candidateIdentity(
+            candidate as unknown as Record<string, unknown>,
+          ),
+          profileHash: hash(profileSelection?.profile ?? {}),
+        },
+        context.pinnedImage,
+        (start) => {
+          acquiredStart = start;
+          owned = invocation.owned = true;
+        },
+      );
+    } else owned = invocation.owned = true;
+    const result = await executeOwnedAttempt(
+      candidate,
+      test,
+      directory,
+      candidates,
+      context,
+      repetition,
+      profileSelection,
+    );
+    const completed = persistAttemptResult(directory, result, repetition);
+    invocation.result = completed;
+    invocation.recordSequence?.();
+    if (context.behaviorLaunch)
+      finishBehaviorAttempt(context.behaviorLaunch, directory);
+    return completed;
+  } catch (error) {
+    if (owned) {
+      const previous = invocation.result ?? readCandidateResult(directory);
+      const failure =
+        error instanceof ContextFailure
+          ? 'context_mismatch'
+          : error instanceof CollectionFailure || previous
+            ? 'collection_incomplete'
+            : 'environment';
+      const result = failedAttemptResult({
+        candidate: candidate.alias,
+        caseId: test.id,
+        profileVariant: profileSelection?.id ?? 'default',
+        repetition,
+        test,
+        image: context.pinnedImage,
+        failure,
+        error,
+        previous,
+      });
+      invocation.result = result;
+      const persistenceFailures: Array<{ step: string; code: string | null }> =
+        [];
+      Object.assign(result, { persistenceFailures });
+      const protect = (step: string, operation: () => void) => {
+        try {
+          operation();
+        } catch (secondary) {
+          // Caller-visible diagnostics are bounded codes, never raw I/O text.
+          persistenceFailures.push({ step, code: diagnosticCode(secondary) });
+        }
+      };
+      // Keep the first real failure, including when sequence/finish persistence
+      // or another cleanup step also fails. A signed success is never edited.
+      protect('failure_result', () =>
+        privateJson(path.join(directory, 'result.json'), result),
+      );
+      protect('interruption_evidence', () =>
+        persistInterruptionEvidence({
+          directory,
+          candidate: candidate.alias,
+          caseId: test.id,
+          failure,
+          stage: (error as any)?.attemptStage ?? 'result_or_finish_commit',
+          turnObserved: failure === 'collection_incomplete',
+          error,
+        }),
+      );
+      protect('execution_sequence', () => invocation.recordSequence?.());
+      protect('controller_interruption', () => {
+        if (context.behaviorLaunch && acquiredStart)
+          interruptBehaviorAttempt(context.behaviorLaunch, acquiredStart, {
+            failure,
+            diagnosticCode: diagnosticCode(error),
+          });
+      });
+    }
+    throw error;
+  }
+}
+async function executeOwnedAttempt(
+  candidate: Candidate,
+  test: SpikeCase | BusinessCase,
+  directory: string,
+  candidates: Candidate[],
+  context: AttemptContext,
+  repetition: number,
+  profileSelection?: {
+    id: string;
+    profile: Record<string, any>;
+    definitionHash: string;
+  },
 ) {
   const { repository, pinnedImage, timeoutMs, freshStates } = context;
-  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   const sourceHash = runtimeSourceHash(repository);
   if (sourceHash !== context.expectedRuntimeSourceHash)
     throw new ContextFailure();
@@ -183,6 +325,7 @@ export async function attempt(
   let service: Awaited<ReturnType<typeof startService>> | null = null;
   let turnObserved = false;
   let stage = 'service_start';
+  let candidateResult: Record<string, unknown> | null = null;
   let interrupted: {
     failure: 'environment' | 'context_mismatch' | 'collection_incomplete';
     error: unknown;
@@ -241,9 +384,14 @@ export async function attempt(
       runtime_session_id: runtime.sessionId,
     });
     const turnPrompts = renderCasePrompts(test);
-    const turnObservations = [];
+    const turnObservations: Array<{
+      observation: TurnObservation;
+      fixtureSequenceStart: number;
+      fixtureSequenceEnd: number;
+    }> = [];
     stage = 'turn_observation';
     for (const prompt of turnPrompts) {
+      const fixtureSequenceStart = (fixture.ledger.at(-1)?.sequence ?? 0) + 1;
       const turn = await observeTurn({
         baseUrl: service.baseUrl,
         cookie: api.cookie,
@@ -253,37 +401,76 @@ export async function attempt(
         timeoutMs,
       });
       turnObserved = true;
-      turnObservations.push(turn);
+      turnObservations.push({
+        observation: turn,
+        fixtureSequenceStart,
+        fixtureSequenceEnd:
+          fixture.ledger.at(-1)?.sequence ?? fixtureSequenceStart - 1,
+      });
       if (turn.failure) break;
     }
-    const finalTurn = turnObservations.at(-1)!;
-    const observation = {
-      ...finalTurn,
-      output: finalTurn.output,
-      tools: turnObservations.flatMap((turn) => turn.tools),
-      apiRequests: turnObservations.flatMap((turn) => turn.apiRequests),
-      trace: turnObservations.flatMap((turn, index) =>
-        turn.trace.map((event) => ({ ...event, turnIndex: index + 1 })),
-      ),
-      elapsedMs: turnObservations.reduce(
-        (total, turn) => total + turn.elapsedMs,
-        0,
-      ),
-      logicalRunMs: turnObservations.every((turn) => turn.logicalRunMs !== null)
-        ? turnObservations.reduce(
-            (total, turn) => total + turn.logicalRunMs!,
-            0,
-          )
-        : null,
-      failure: turnObservations.find((turn) => turn.failure)?.failure ?? null,
-      turns: turnObservations.map((turn) => ({
-        output: turn.output,
+    const finalTurn = turnObservations.at(-1)!.observation;
+    const capturedTurns = turnObservations.map(
+      (
+        { observation: turn, fixtureSequenceStart, fixtureSequenceEnd },
+        index,
+      ) => ({
+        turnIndex: index + 1,
+        runId: turn.runId,
         turnId: turn.turnId,
         messageTurnId: turn.messageTurnId,
         reason: turn.reason,
         failure: turn.failure,
-      })),
+        fixtureSequenceStart,
+        fixtureSequenceEnd,
+        streamTools: turn.tools,
+        output: turn.output,
+      }),
+    );
+    const perTurnFixtureEvidence = buildFixtureTurnEvidence({
+      turns: capturedTurns,
+      ledger: fixture.ledger,
+      expectedTurnCount: turnPrompts.length,
+    });
+    const observation = {
+      ...finalTurn,
+      output: finalTurn.output,
+      tools: turnObservations.flatMap((entry) => entry.observation.tools),
+      apiRequests: turnObservations.flatMap(
+        (entry) => entry.observation.apiRequests,
+      ),
+      trace: turnObservations.flatMap((entry, index) =>
+        entry.observation.trace.map((event) => ({
+          ...event,
+          turnIndex: index + 1,
+        })),
+      ),
+      elapsedMs: turnObservations.reduce(
+        (total, entry) => total + entry.observation.elapsedMs,
+        0,
+      ),
+      logicalRunMs: turnObservations.every(
+        (entry) => entry.observation.logicalRunMs !== null,
+      )
+        ? turnObservations.reduce(
+            (total, entry) => total + entry.observation.logicalRunMs!,
+            0,
+          )
+        : null,
+      failure:
+        turnObservations.find((entry) => entry.observation.failure)?.observation
+          .failure ?? null,
+      expectedTurnCount: turnPrompts.length,
+      turns: capturedTurns,
+      perTurnFixtureEvidence,
     };
+    const turnEvidenceCheck = verifyTraceTurnEvidence({
+      trace: observation,
+      ledger: fixture.ledger,
+      expectedTurnCount: turnPrompts.length,
+    });
+    observation.perTurnFixtureEvidence = turnEvidenceCheck.evidence;
+    const turnEvidenceMatched = turnEvidenceCheck.matched;
     stage = 'trace_persist';
     privateJson(path.join(directory, 'trace.json'), observation);
     stage = 'post_turn_context';
@@ -391,6 +578,7 @@ export async function attempt(
       contextVerified: contextEvidence.verified,
       freshState,
       auditMatched,
+      turnEvidenceMatched,
       mcpRuntimeReady: mcpRuntime.ready,
       toolUnavailable: audit.toolUnavailableCalls.length > 0,
       fixtureBypass: audit.bypassedFixtureCalls.length > 0,
@@ -404,6 +592,7 @@ export async function attempt(
       profileVariant: profileSelection?.id ?? 'default',
       profileDefinitionHash: profileSelection?.definitionHash ?? null,
       repetition,
+      executionImage: pinnedImage,
       output: observation.output,
       ...assessment,
       businessPass: business.pass,
@@ -421,6 +610,7 @@ export async function attempt(
       gates: {
         modelIdentity: usage.identityVerified && !candidate.gateway,
         independentFixture: auditMatched,
+        perTurnFixtureEvidence: turnEvidenceMatched,
         mcpRuntimeReady: mcpRuntime.ready,
         toolUnavailable: audit.toolUnavailableCalls.length > 0,
         fixtureBypass: audit.bypassedFixtureCalls.length > 0,
@@ -454,6 +644,38 @@ export async function attempt(
       fixtureStateHash: hash(fixture.state),
       fixtureStateReconciled,
       fixtureAudit: audit,
+      perTurnFixtureEvidence: turnEvidenceCheck.evidence,
+      capabilityEvidence: buildCapabilityCoverageAttempt({
+        category: isBusinessCase ? (test as BusinessCase).category : 'spike',
+        caseTags: isBusinessCase ? (test as BusinessCase).tags : [],
+        expectedStatus: test.expected.status,
+        selectedSkillIds: actualContext?.skills.selectedSkillIds ?? [],
+        selectedMcpServers: actualContext?.mcp.serverIds ?? [],
+        availableFixtureTools: mcpRuntimeEvidence?.fixtureTools ?? [],
+        fixtureRuntimeStatus:
+          mcpRuntimeEvidence?.mcpServers.find(
+            (server) => server.name === 'commerce_fixture',
+          )?.status ?? 'missing',
+        requiredTools: isBusinessCase
+          ? (test as BusinessCase).tools.required
+          : ((test as SpikeCase).requiredTools.map((requirement) => ({
+              name: requirement.name,
+              arguments: requirement.arguments,
+            })) as ToolRequirement[]),
+        routingOracle: isBusinessCase
+          ? (test as BusinessCase).routingOracle
+          : undefined,
+        observedToolNames: observation.tools.map((tool) => tool.name),
+        actualStatus: isBusinessCase
+          ? (parseBusinessOutput(observation.output).answer?.status ?? null)
+          : null,
+        businessPass: business.pass,
+        measurementValid: assessment.measurementValid,
+        measurementFailure: assessment.measurementFailure,
+        calls: fixture.ledger,
+        turns: perTurnFixtureEvidence.turns,
+        turnEvidenceComplete: turnEvidenceMatched,
+      }),
       fixtureLedgerSummary: fixture.ledger.map((call) => ({
         name: call.name,
         arguments: call.arguments,
@@ -466,7 +688,8 @@ export async function attempt(
       business: business.checks,
     };
     stage = 'result_persist';
-    return persistAttemptResult(directory, result, repetition);
+    privateJson(path.join(directory, 'result.candidate.json'), result);
+    candidateResult = result;
   } catch (error) {
     interrupted = {
       failure:
@@ -477,32 +700,44 @@ export async function attempt(
             : 'environment',
       error,
     };
-    if (error instanceof ContextFailure) throw error;
-    if (turnObserved) throw new CollectionFailure();
-    throw error;
   } finally {
-    try {
-      if (service) await stopService(service.child);
-    } finally {
+    const cleanup = async (name: string, call: () => unknown) => {
       try {
-        if (isBusinessCase)
-          privateJson(
-            path.join(directory, 'fixture-state.json'),
-            fixture.state,
-          );
-        await fixture.close();
-      } finally {
-        if (interrupted)
-          persistInterruptionEvidence({
-            directory,
-            candidate: candidate.alias,
-            caseId: test.id,
-            failure: interrupted.failure,
-            stage,
-            turnObserved,
-            error: interrupted.error,
-          });
+        await call();
+      } catch (error) {
+        // The first error is authoritative; later cleanup failures never mask it.
+        if (!interrupted) {
+          stage = name;
+          interrupted = {
+            failure: turnObserved ? 'collection_incomplete' : 'environment',
+            error,
+          };
+        }
       }
-    }
+    };
+    await cleanup('service_stop', async () => {
+      if (service) await stopService(service.child);
+    });
+    await cleanup('fixture_state_persist', () => {
+      if (isBusinessCase)
+        privateJson(path.join(directory, 'fixture-state.json'), fixture.state);
+    });
+    await cleanup('fixture_close', () => fixture.close());
   }
+  if (interrupted) {
+    const failure = interrupted as { failure: string; error: unknown };
+    const error =
+      failure.error instanceof ContextFailure
+        ? failure.error
+        : turnObserved
+          ? new CollectionFailure('attempt_collection_failed', {
+              cause: failure.error,
+            })
+          : failure.error;
+    if (error && typeof error === 'object')
+      Object.assign(error, { attemptStage: stage });
+    throw error;
+  }
+  if (!candidateResult) throw new CollectionFailure('attempt_result_missing');
+  return candidateResult;
 }
