@@ -199,7 +199,9 @@ test('v72 backfills real v71 tables without changing legacy ownership, balance o
   const expectedProfiles = seedV71();
   db.initDatabase();
   // The v72 backfill still runs; the chain now continues to the current head.
-  expect(db.getRouterState('schema_version')).toBe('73');
+  expect(db.getRouterState('schema_version')).toBe(
+    String(db.CURRENT_SCHEMA_VERSION),
+  );
   const probe = new Database(dbPath, { readonly: true });
   try {
     for (const userId of ['a', 'b', 'c']) {

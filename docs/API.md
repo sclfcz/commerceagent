@@ -27,6 +27,7 @@
 | `/api/channel-accounts`            | `src/routes/channel-accounts.ts` | 多渠道账号                    |
 | `/api/config`                      | `src/routes/config.ts`           | Provider、系统与兼容渠道配置  |
 | `/api/tasks`                       | `src/routes/tasks.ts`            | 定时任务和运行                |
+| `/api/support`                     | `src/routes/support.ts`          | 退款申请与转人工队列          |
 | `/api/memory`                      | `src/routes/memory.ts`           | Workspace Memory v2           |
 | `/api/skills`                      | `src/routes/skills.ts`           | 用户 Skills                   |
 | `/api/mcp-servers`                 | `src/routes/mcp-servers.ts`      | 用户/系统 MCP                 |
@@ -493,6 +494,30 @@ Legacy 渠道 facade 位于 `/api/config/user-im/*`，涵盖飞书、Telegram、
 
 PATCH 修改 `chat_jid` 时会同时更新任务的具体 `delivery_route_jid`。已经物化的 Run
 在 `definition_snapshot` 中冻结原投递路由，不会因后续任务编辑而切换目标。
+
+## 客户服务兜底
+
+Agent 运行时的退款申请和转人工记录由 MCP 工具写入，Web 只提供只读查询：
+
+- `GET /api/support/refund-requests`
+- `GET /api/support/handoffs`
+
+查询参数：`folder`（限定单个工作区，无权访问返回 404）、`status`（非法值返回
+400）、`limit`（1–200，默认 50）。两个接口只返回当前用户 `canAccessGroup`（组织
+`workspace.use`）可访问的工作区，并且记录的 `org_id` 必须与该工作区登记的组织一致；
+admin 没有跨组织旁路。
+
+数据来源：
+
+- `create_refund_request` 写入 `refund_requests`，状态固定从 `pending` 开始，等待
+  人工审核。同一工作区同一订单只允许一条 `pending` 记录，重复申请返回
+  `duplicate_refund_request` 且不新增记录。
+- `escalate_to_human` 写入 `human_handoffs`，状态从 `queued` 开始。同一订单重复
+  升级返回已有记录，不重复入队。
+
+两者的工作区、`org_id`、`created_by`、Runtime Session 与来源会话都由主进程根据
+IPC 目录推导，请求体不能指定。退款申请不代表资金到账；本次不提供审核、批准、拒绝或关闭
+接口。
 
 ## Skills、MCP 和 Plugins
 

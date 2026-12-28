@@ -85,6 +85,10 @@ import {
   createChannelReliabilitySchema,
 } from './channel-reliability-store.js';
 import {
+  bindCustomerSupportDatabase,
+  createCustomerSupportSchema,
+} from './customer-support.js';
+import {
   bindWorkspaceMemoryDatabase,
   deleteWorkspaceMemoryData,
   resetWorkspaceMemoryData,
@@ -146,7 +150,7 @@ export function getOrgMemberImIdentity(accountId: string, senderId: string) {
  * restating the number. Hardcoding it meant every schema bump edited a dozen
  * unrelated test files, which is churn that hides real assertion changes.
  */
-export const CURRENT_SCHEMA_VERSION = 73;
+export const CURRENT_SCHEMA_VERSION = 74;
 
 export function isDatabaseInitialized(): boolean {
   return Boolean(db?.open);
@@ -2441,6 +2445,10 @@ export function initDatabase(): void {
   createChannelReliabilitySchema(db);
   bindChannelReliabilityDatabase(db);
 
+  // Schema for these tables lands in the v74 migration below, after the v72
+  // organization tables they reference exist.
+  bindCustomerSupportDatabase(db);
+
   // v63 -> v64: early Feishu reply enrichment embedded quoted ancestors in
   // messages.content, leaking prompt scaffolding into Web history and then
   // duplicating it again during fresh-session recovery. Clean only rows whose
@@ -2565,6 +2573,29 @@ export function initDatabase(): void {
       throw error;
     }
   }
+
+  // v73 -> v74: durable Agent-authored customer-service side effects. Refund
+  // requests stay `pending` until a human reviews them; queued handoffs are
+  // the operator queue. Both are Workspace-scoped, carry the Workspace's
+  // org_id, and are deduplicated per order by a partial unique index on the
+  // open status.
+  if (Number(rawSchemaVersionBeforeInit ?? 0) < 74) {
+    try {
+      migrateCustomerSupportSchema();
+    } catch (error) {
+      closeDatabase();
+      throw error;
+    }
+  }
+}
+
+function migrateCustomerSupportSchema(): void {
+  db.transaction(() => {
+    createCustomerSupportSchema(db);
+    db.prepare(
+      'INSERT OR REPLACE INTO router_state (key, value) VALUES (?, ?)',
+    ).run('schema_version', String(CURRENT_SCHEMA_VERSION));
+  }).immediate();
 }
 
 function migrateOrgCapabilitiesAndIdentity(): void {
@@ -15295,6 +15326,7 @@ export function closeDatabase(): void {
   bindChannelReliabilityDatabase(null);
   bindWorkspaceMemoryDatabase(null);
   bindOwnerProfileDatabase(null);
+  bindCustomerSupportDatabase(null);
   if (db) {
     db.close();
   }

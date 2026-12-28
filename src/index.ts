@@ -236,6 +236,11 @@ import {
   isCommerceAgentOwnerProfileRuntimeStructurallyEligible,
 } from './commerceagent-bootstrap.js';
 import {
+  handleCreateRefundRequestIpc,
+  handleEscalateToHumanIpc,
+  type CustomerSupportActor,
+} from './customer-support.js';
+import {
   acknowledgeCommerceAgentOwnerIntroduction,
   claimCommerceAgentOwnerIntroduction,
   clearCommerceAgentOwnerPreferredAddress,
@@ -11394,6 +11399,8 @@ function startIpcWatcher(): void {
           'agent_profile_discard_result_',
           'workspace_memory_result_',
           'commerceagent_owner_profile_result_',
+          'create_refund_request_result_',
+          'escalate_to_human_result_',
         ];
         const isResultFile = (name: string) =>
           RESULT_FILE_PREFIXES.some((p) => name.startsWith(p));
@@ -11749,6 +11756,11 @@ async function processTaskIpc(
     // For list_tasks
     isAdminHome?: boolean;
     includeDeleted?: boolean;
+    // For customer-service side effects (refund request / human handoff)
+    order_id?: string;
+    amount?: number;
+    currency?: string;
+    reason?: string;
     // For discord_get_history
     limit?: number;
     before?: string;
@@ -11994,6 +12006,26 @@ async function processTaskIpc(
     };
     return { user, workspaceJid, activeTurn, context };
   };
+
+  // Agent-authored customer-service side effects (refund requests, human
+  // handoffs) are scoped to the Workspace whose IPC directory delivered the
+  // request. The runner cannot name another Workspace, and a runner-supplied
+  // chatJid is kept only when it really belongs to this Workspace. Built on
+  // demand so ordinary IPC traffic pays no extra session lookup.
+  // The organization comes from the delivering Workspace registration, the
+  // same org_id the org ACL uses to authorize reads of these rows.
+  const customerSupportActor = (): CustomerSupportActor => ({
+    groupFolder: sourceGroup,
+    orgId: readResourceOrgId('group', sourceJid),
+    agentId: ipcAgentId,
+    sessionId: getSession(sourceGroup, ipcAgentId ?? undefined) ?? null,
+    createdBy: sourceGroupEntry?.created_by ?? null,
+    chatJid:
+      typeof data.chatJid === 'string' &&
+      getJidsByFolder(sourceGroup).includes(data.chatJid)
+        ? data.chatJid
+        : null,
+  });
 
   switch (data.type) {
     case 'commerceagent_owner_profile': {
@@ -14252,6 +14284,68 @@ async function processTaskIpc(
         finishSendFile(false, 'Invalid send_file request.');
       }
       break;
+
+    case 'create_refund_request': {
+      if (!data.requestId || !SAFE_REQUEST_ID_RE.test(data.requestId)) {
+        logger.warn(
+          { sourceGroup, requestId: data.requestId },
+          'Rejected create_refund_request with invalid requestId',
+        );
+        break;
+      }
+      try {
+        writeTaskResult(
+          tasksDir,
+          'create_refund_request',
+          data.requestId,
+          handleCreateRefundRequestIpc(
+            customerSupportActor(),
+            data as Record<string, unknown>,
+          ),
+        );
+      } catch (err) {
+        logger.error(
+          { err, sourceGroup },
+          'Failed to record refund request from IPC',
+        );
+        writeTaskResult(tasksDir, 'create_refund_request', data.requestId, {
+          success: false,
+          error: 'Failed to record refund request.',
+        });
+      }
+      break;
+    }
+
+    case 'escalate_to_human': {
+      if (!data.requestId || !SAFE_REQUEST_ID_RE.test(data.requestId)) {
+        logger.warn(
+          { sourceGroup, requestId: data.requestId },
+          'Rejected escalate_to_human with invalid requestId',
+        );
+        break;
+      }
+      try {
+        writeTaskResult(
+          tasksDir,
+          'escalate_to_human',
+          data.requestId,
+          handleEscalateToHumanIpc(
+            customerSupportActor(),
+            data as Record<string, unknown>,
+          ),
+        );
+      } catch (err) {
+        logger.error(
+          { err, sourceGroup },
+          'Failed to record human handoff from IPC',
+        );
+        writeTaskResult(tasksDir, 'escalate_to_human', data.requestId, {
+          success: false,
+          error: 'Failed to record human handoff.',
+        });
+      }
+      break;
+    }
 
     default:
       logger.warn({ type: data.type }, 'Unknown IPC task type');

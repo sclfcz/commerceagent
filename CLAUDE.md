@@ -58,6 +58,7 @@ Agent Profile（身份、四段 Prompt、能力策略）
 | `src/distributed/`                 | 可选的分布式派发层：MySQL 租约认领、Outbox + RabbitMQ 唤醒、Redis 租户准入与 IM 连接持有权，默认关闭 |
 | `src/channel-mount-service.ts`     | 工作区/会话绑定和原生线程路由                                                                        |
 | `src/channel-reliability-store.ts` | Inbox、Turn、Outbox、Streaming Card 的持久状态机                                                     |
+| `src/customer-support.ts`          | 退款申请与转人工兜底的持久化、幂等和 IPC 结果                                                        |
 | `src/im-manager.ts`                | 多用户、多账号渠道连接池                                                                             |
 | `src/agent-capability-preview.ts`  | Agent 最终上下文和能力预览                                                                           |
 | `src/claude-context-resolver.ts`   | Claude 上下文、Skills 与来源解析                                                                     |
@@ -265,6 +266,7 @@ Workspace Memory v2 不在 SQLite：它使用独立 PostgreSQL 库（`MEMORY_DAT
   `im_context_bindings`
 - 消息与调度：`chats`、`messages`、`scheduled_tasks`、`task_runs`、
   `task_run_logs`
+- 客户服务兜底：`refund_requests`、`human_handoffs`
 - 用量与计费：`usage_records`、`usage_events`、`usage_daily_summary` 及
   `billing_*`、订阅、余额和兑换码相关表
 

@@ -221,18 +221,22 @@ describe('v72 organization upgrade safety', () => {
     fs.writeFileSync(invalidDir, 'blocks mkdir');
     process.env.COMMERCEAGENT_MIGRATION_BACKUP_DIR = invalidDir;
     expect(() => db.initDatabase()).toThrow(
-      /migration v71→v73: pre-migration backup failed/,
+      `migration v71→v${db.CURRENT_SCHEMA_VERSION}: pre-migration backup failed`,
     );
     expectOriginalV71(dbPath);
 
     process.env.COMMERCEAGENT_MIGRATION_BACKUP_DIR = migrationBackups;
     db.initDatabase();
-    expect(db.getRouterState('schema_version')).toBe('73');
+    expect(db.getRouterState('schema_version')).toBe(
+      String(db.CURRENT_SCHEMA_VERSION),
+    );
     expect(db.getUserBalance('legacy').balance_usd).toBe(31.25);
     db.closeDatabase();
     const backups = fs.readdirSync(migrationBackups);
     expect(backups).toHaveLength(1);
-    expect(backups[0]).toMatch(/^messages-v71-to-v73-/);
+    expect(backups[0]).toMatch(
+      new RegExp(`^messages-v71-to-v${db.CURRENT_SCHEMA_VERSION}-`),
+    );
     expectOriginalV71(path.join(migrationBackups, backups[0]));
 
     db.initDatabase();
@@ -243,7 +247,7 @@ describe('v72 organization upgrade safety', () => {
     seedV71Balance();
     const probe = new Database(dbPath);
     probe.exec(`CREATE TRIGGER fail_v72_version BEFORE INSERT ON router_state
-      WHEN NEW.key = 'schema_version' AND NEW.value = '73'
+      WHEN NEW.key = 'schema_version' AND NEW.value = '${db.CURRENT_SCHEMA_VERSION}'
       BEGIN SELECT RAISE(ABORT, 'injected upgrade failure'); END`);
     probe.close();
     process.env.COMMERCEAGENT_MIGRATION_BACKUP_DIR = migrationBackups;
@@ -251,14 +255,15 @@ describe('v72 organization upgrade safety', () => {
     expectOriginalV71(dbPath);
   });
 
-  test('rejects a v74 database before creating tables or writing a backup', () => {
+  test('rejects a newer-than-head database before creating tables or writing a backup', () => {
+    const futureVersion = db.CURRENT_SCHEMA_VERSION + 1;
     const future = new Database(dbPath);
     future.exec(`CREATE TABLE router_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-      INSERT INTO router_state (key, value) VALUES ('schema_version', '74');`);
+      INSERT INTO router_state (key, value) VALUES ('schema_version', '${futureVersion}');`);
     future.close();
     process.env.COMMERCEAGENT_MIGRATION_BACKUP_DIR = migrationBackups;
     expect(() => db.initDatabase()).toThrow(
-      /schema v74 is newer than supported v73; refusing downgrade/,
+      `schema v${futureVersion} is newer than supported v${db.CURRENT_SCHEMA_VERSION}; refusing downgrade`,
     );
     expect(fs.existsSync(migrationBackups)).toBe(false);
     const probe = new Database(dbPath, { readonly: true });
@@ -271,7 +276,7 @@ describe('v72 organization upgrade safety', () => {
             "SELECT value FROM router_state WHERE key = 'schema_version'",
           )
           .get(),
-      ).toEqual({ value: '74' });
+      ).toEqual({ value: String(futureVersion) });
     } finally {
       probe.close();
     }
@@ -286,8 +291,8 @@ describe('schema version head', () => {
     // one assertion that fails when the head moves, forcing whoever bumps it
     // to confirm the matching migration block — and a test covering it —
     // actually landed. Update the literal in the same commit as the migration.
-    // v72 seeds personal organizations and backfills shadow resource ownership.
-    // See tests/org-schema-v72-migration.test.ts.
-    expect(db.CURRENT_SCHEMA_VERSION).toBe(73);
+    // v74: adds refund_requests and human_handoffs; see
+    // tests/schema-v74-customer-support.test.ts for migration coverage.
+    expect(db.CURRENT_SCHEMA_VERSION).toBe(74);
   });
 });

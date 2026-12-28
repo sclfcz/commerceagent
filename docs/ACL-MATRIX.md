@@ -65,6 +65,7 @@
 | `/api/skills/*`                                     | Login，仅本人用户 Skills                      |
 | 用户级 `/api/mcp-servers/*`                         | Login，仅本人配置                             |
 | Workspace Memory v2                                 | Login + Workspace owner ACL，见 4.5           |
+| `/api/support/*`                                    | Login + `canAccessGroup`，见 4.8              |
 | CommerceAgent Owner Profile                         | Home actual owner + runtime exact-turn gate   |
 | `/api/usage/*`                                      | Login；普通用户只见本人，管理视图再按角色过滤 |
 | `/api/billing/my/*`                                 | Login，仅本人                                 |
@@ -235,6 +236,31 @@ read-only 投影按 host-issued turn ID 精确匹配当前或已接纳的 queued
 不再可解析的会话）会被停止，同工作区的其他会话、其他岗位成员与无引用的服务身份
 不受影响。
 
+### 4.8 客户服务兜底记录
+
+`/api/support/refund-requests` 和 `/api/support/handoffs` 是只读队列：
+
+| 操作                       | 权限                                                     |
+| -------------------------- | -------------------------------------------------------- |
+| GET 列表（可跨多个工作区） | `canAccessGroup()`（组织 `workspace.use`），admin 无旁路 |
+| `?folder=` 指定无权工作区  | 返回 404，不确认该工作区是否存在                         |
+
+记录按 `(group_folder, org_id)` 读取：只有调用者在该工作区登记所属组织持有
+`workspace.use` 时才可见；工作区迁移组织后，旧组织下写入的记录不会对新组织暴露。
+
+Agent 侧写入不经过 Cookie，而是绑定 IPC 目录：
+
+- 工作区固定为投递该 IPC 请求的 `registered_groups.folder`，请求体不能指定。
+- `org_id` 取自投递 IPC 的工作区登记（`registered_groups.org_id`）；无法解析组织时
+  拒绝写入（`workspace_org_unresolved`）。
+- `created_by`、Runtime Session 取自该工作区记录与当前 Agent 会话。
+- 来源会话 `chat_jid` 只在它确实属于该工作区时才记录，否则为空。
+- 同一工作区同一订单的 `pending` 退款申请与 `queued` 转人工记录各自唯一；这是
+  幂等边界，不是跨工作区限制，其他工作区可以独立处理同一订单号。
+- 退款申请只表示等待人工审核，不触发任何资金动作；本次没有批准/拒绝接口。
+- `create_refund_request` 与 `escalate_to_human` 是 Runner 内置 CommerceAgent MCP
+  工具，与其他内置工具一样不经过 4.7 的组织能力授权层。
+
 ## 5. 工作区与 Session 渠道绑定
 
 写操作统一要求目标工作区 Modify，同时校验 IM Chat 属于同一用户、同一渠道账号，
@@ -398,4 +424,6 @@ Agent MCP 调用没有 Cookie，但必须携带由主进程创建的运行上下
 - `tests/channel-binding-rest-contract.test.ts`
 - `tests/channel-account-*.test.ts`
 - `tests/mcp-runtime-secret-boundary.test.ts`
+- `tests/customer-support-store.test.ts`
+- `tests/routes-support-org-scope.test.ts`
 - `tests/host-execution-policy.test.ts`

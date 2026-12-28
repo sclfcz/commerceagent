@@ -324,6 +324,31 @@ async function callWorkspaceMemory(
   return result;
 }
 
+/**
+ * Record an Agent-authored customer-service side effect in the host database.
+ * The host derives the Workspace from the IPC directory, so the request body
+ * carries no ownership fields and cannot target another Workspace.
+ */
+async function callCustomerSupport(
+  ctx: McpContext,
+  type: 'create_refund_request' | 'escalate_to_human',
+  payload: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const requestId = newRequestId();
+  return pollIpcResult(
+    path.join(ctx.workspaceIpc, 'tasks'),
+    {
+      ...payload,
+      type,
+      requestId,
+      chatJid: ctx.chatJid,
+      sessionId: ctx.currentSessionId || undefined,
+      timestamp: new Date().toISOString(),
+    },
+    `${type}_result`,
+  );
+}
+
 async function callCommerceAgentOwnerProfile(
   ctx: McpContext,
   operation: 'get' | 'set' | 'clear' | 'skip' | 'ack_first_wake',
@@ -2276,6 +2301,125 @@ Returns null if the current chat is a DM (DMs do not belong to a server). Only w
               {
                 type: 'text' as const,
                 text: 'Timeout waiting for Discord server info response.',
+              },
+            ],
+            isError: true,
+          };
+        }
+      },
+    ),
+
+    // --- customer service: refund request / human handoff ---
+    tool(
+      'create_refund_request',
+      'Create a pending refund request for an order in this Workspace. The host records it for human review; it never moves money, and the request stays pending until an operator decides. Verify the order and the applicable policy first, and escalate_to_human instead when the terms conflict or the order does not qualify. One pending request per order: repeating it for the same order returns an error and creates nothing.',
+      {
+        order_id: z.string().trim().min(1).max(128),
+        amount: z
+          .number()
+          .positive()
+          .max(1_000_000_000_000)
+          .describe('Refund amount in the order currency, greater than zero'),
+        currency: z
+          .string()
+          .trim()
+          .regex(/^[A-Za-z]{3}$/)
+          .describe('ISO 4217 currency code, e.g. USD'),
+      },
+      async (args) => {
+        try {
+          const result = await callCustomerSupport(
+            ctx,
+            'create_refund_request',
+            {
+              order_id: args.order_id,
+              amount: args.amount,
+              currency: args.currency,
+            },
+          );
+          if (result.success === false) {
+            return {
+              content: [
+                {
+                  type: 'text' as const,
+                  text: `Error: ${
+                    typeof result.error === 'string'
+                      ? result.error
+                      : 'Refund request was not created.'
+                  }`,
+                },
+              ],
+              isError: true,
+            };
+          }
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: `${JSON.stringify(result.refund_request, null, 2)}\n\nThe refund request is pending human review. Do not tell the user the money has been refunded.`,
+              },
+            ],
+          };
+        } catch {
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: 'Timeout waiting for the refund request to be recorded.',
+              },
+            ],
+            isError: true,
+          };
+        }
+      },
+    ),
+    tool(
+      'escalate_to_human',
+      'Queue a human follow-up for an order in this Workspace so an operator can take over the conversation. Use it when the policy conflicts, the record is insufficient, or the customer asks to bypass the terms. Repeating it for the same order returns the existing queued handoff. Tell the user that a human will follow up; never claim the issue is already resolved.',
+      {
+        order_id: z.string().trim().min(1).max(128),
+        reason: z
+          .string()
+          .trim()
+          .min(1)
+          .max(2_000)
+          .describe('Why a human must take over, with the evidence checked'),
+      },
+      async (args) => {
+        try {
+          const result = await callCustomerSupport(ctx, 'escalate_to_human', {
+            order_id: args.order_id,
+            reason: args.reason,
+          });
+          if (result.success === false) {
+            return {
+              content: [
+                {
+                  type: 'text' as const,
+                  text: `Error: ${
+                    typeof result.error === 'string'
+                      ? result.error
+                      : 'Human handoff was not recorded.'
+                  }`,
+                },
+              ],
+              isError: true,
+            };
+          }
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: `${JSON.stringify(result.handoff, null, 2)}\n\nA human operator will follow up. Do not tell the user the case is resolved.`,
+              },
+            ],
+          };
+        } catch {
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: 'Timeout waiting for the human handoff to be recorded.',
               },
             ],
             isError: true,
