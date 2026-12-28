@@ -297,6 +297,7 @@ import {
   getChannelTurnRun,
   getUncertainChannelOutboxForTurn,
   CHANNEL_RELIABILITY_TERMINAL_STATUSES,
+  type ChannelOutboxItem,
 } from './channel-reliability-store.js';
 import { ChannelTurnRuntime } from './channel-turn-runtime.js';
 import { resolveStickyChannelOwner } from './channel-session-owner.js';
@@ -2608,7 +2609,8 @@ async function deliverScopedChannelOutput(
   input: {
     kind: 'text' | 'card' | 'image' | 'file';
     payload: unknown;
-    send: () => Promise<void>;
+    /** Receives the durable row so providers can dedup on its key. */
+    send: (item: ChannelOutboxItem) => Promise<void>;
   },
 ): Promise<boolean | null> {
   if (!ref) return null;
@@ -2693,7 +2695,7 @@ async function deliverScopedChannelOutput(
       mode: 'single',
       send: async ({ item }) => {
         // deliverChannelOutboxItem persists `sending` before entering here.
-        await input.send();
+        await input.send(item);
         return {
           providerMessageId: syntheticChannelProviderAck({
             turnRunId: scope.turnRunId,
@@ -2782,7 +2784,11 @@ async function sendImWithRetry(
             deliveryOptions?.presentation,
             outboxMetadata,
           ),
-          send: () => imManager.sendMessage(imJid, text, [], deliveryOptions),
+          send: (item) =>
+            imManager.sendMessage(imJid, text, [], {
+              ...deliveryOptions,
+              providerDedupKey: item.idempotencyKey,
+            }),
         },
       );
       ok = delivered === true;

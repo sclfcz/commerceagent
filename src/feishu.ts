@@ -1,3 +1,5 @@
+import { feishuMessageDedupUuid } from './feishu-dedup.js';
+import type { ChannelMessageDeliveryOptions } from './im-channel.js';
 import fs from 'fs';
 import { randomUUID } from 'node:crypto';
 import * as fsPromises from 'node:fs/promises';
@@ -1674,6 +1676,7 @@ export function createFeishuConnection(
     msgType: string,
     content: string,
     replyInThread: boolean,
+    uuid?: string,
   ): Promise<void> {
     if (!client) throw new Error('Feishu client is not initialized');
     const reply = async (threaded: boolean) => {
@@ -1683,6 +1686,7 @@ export function createFeishuConnection(
           content,
           msg_type: msgType,
           ...(threaded ? { reply_in_thread: true } : {}),
+          ...(uuid ? { uuid } : {}),
         },
       });
       assertFeishuApiSuccess('Feishu message.reply', response);
@@ -1717,7 +1721,11 @@ export function createFeishuConnection(
     chatId: string,
     msgType: string,
     content: string,
+    dedupKey?: string,
   ): Promise<void> {
+    const uuid = dedupKey
+      ? feishuMessageDedupUuid(dedupKey, msgType)
+      : undefined;
     if (!client) throw new Error('Feishu client is not initialized');
     const target = requireFeishuRouteTarget(chatId);
     const receiveIdType = target.chatId.startsWith('oc_')
@@ -1730,6 +1738,7 @@ export function createFeishuConnection(
         msgType,
         content,
         target.replyInThread,
+        uuid,
       );
     } else {
       const response = await client.im.v1.message.create({
@@ -1738,6 +1747,7 @@ export function createFeishuConnection(
           receive_id: target.chatId,
           msg_type: msgType,
           content,
+          ...(uuid ? { uuid } : {}),
         },
       });
       assertFeishuApiSuccess('Feishu message.create', response);
@@ -3455,19 +3465,25 @@ export function createFeishuConnection(
       chatId: string,
       text: string,
       localImagePaths?: string[],
-      options?: { presentation?: 'default' | 'native' },
+      options?: ChannelMessageDeliveryOptions,
     ): Promise<void> {
       if (!client) {
         throw new Error('Feishu client is not initialized');
       }
 
       requireFeishuRouteTarget(chatId);
+      const dedupKey = options?.providerDedupKey;
 
       try {
         // Proactive-mode workspace Agents speak as ordinary native rich-text
         // messages. They never enter the interactive-card presentation lane.
         if (options?.presentation === 'native') {
-          await sendToFeishu(chatId, 'post', buildPostMdFallback(text));
+          await sendToFeishu(
+            chatId,
+            'post',
+            buildPostMdFallback(text),
+            dedupKey,
+          );
         } else {
           if (text.startsWith('{"type":"interactive"')) {
             // Detect pre-built Feishu interactive card JSON — send directly
@@ -3475,7 +3491,7 @@ export function createFeishuConnection(
             try {
               const parsed = JSON.parse(text);
               if (parsed.type === 'interactive' && parsed.card) {
-                await sendToFeishu(chatId, 'interactive', text);
+                await sendToFeishu(chatId, 'interactive', text, dedupKey);
                 return;
               }
             } catch {
@@ -3489,18 +3505,28 @@ export function createFeishuConnection(
           const usePostMd = tableCount > CARD_TABLE_LIMIT;
 
           if (usePostMd) {
-            await sendToFeishu(chatId, 'post', buildPostMdFallback(text));
+            await sendToFeishu(
+              chatId,
+              'post',
+              buildPostMdFallback(text),
+              dedupKey,
+            );
           } else {
             const card = buildInteractiveCard(text);
             const content = JSON.stringify(card);
             try {
-              await sendToFeishu(chatId, 'interactive', content);
+              await sendToFeishu(chatId, 'interactive', content, dedupKey);
             } catch (err) {
               logger.warn(
                 { err, chatId },
                 'Feishu interactive send failed, fallback to post+md',
               );
-              await sendToFeishu(chatId, 'post', buildPostMdFallback(text));
+              await sendToFeishu(
+                chatId,
+                'post',
+                buildPostMdFallback(text),
+                dedupKey,
+              );
             }
           }
         }

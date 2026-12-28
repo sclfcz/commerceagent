@@ -249,6 +249,12 @@ export interface IMChannel {
 export interface ChannelMessageDeliveryOptions {
   /** `native` avoids bot/card presentation for Proactive-mode workspace Agents. */
   presentation?: 'default' | 'native';
+  /**
+   * Stable key of the durable outbox row this send belongs to. Providers with
+   * request-level dedup (Feishu `uuid`) derive one key per physical message
+   * from it, so a repeat of the same send cannot post a second copy.
+   */
+  providerDedupKey?: string;
 }
 
 // ─── Channel Registry ───────────────────────────────────────────

@@ -197,6 +197,26 @@ describe('IM strict send acknowledgement', () => {
     });
   });
 
+  test('Feishu passes a per-message dedup uuid derived from the outbox key', async () => {
+    const { feishu } = await connectedTransports();
+    const { feishuMessageDedupUuid } = await import('../src/feishu-dedup.js');
+
+    await feishu.sendMessage('oc_1', '已为你登记退款', undefined, {
+      providerDedupKey: 'turn-1:text',
+    });
+    expect(controls.feishuMessageCreate).toHaveBeenCalledOnce();
+    expect(controls.feishuMessageCreate.mock.calls[0][0].data.uuid).toBe(
+      feishuMessageDedupUuid('turn-1:text', 'interactive'),
+    );
+
+    // Without an outbox key the request carries no uuid, as before.
+    controls.feishuMessageCreate.mockClear();
+    await feishu.sendMessage('oc_1', 'plain');
+    expect(
+      controls.feishuMessageCreate.mock.calls[0][0].data,
+    ).not.toHaveProperty('uuid');
+  });
+
   test('Feishu chat inventory reports every visible chat to registration', async () => {
     const feishu = createFeishuConnection({
       appId: 'app',
