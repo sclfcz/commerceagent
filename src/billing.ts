@@ -27,6 +27,7 @@ import {
   expireSubscriptions,
   getDailyUsageSumForMonth,
   correctMonthlyUsage,
+  runInImmediateTransaction,
 } from './db.js';
 import { getSystemSettings } from './runtime-config.js';
 import { logger } from './logger.js';
@@ -742,78 +743,94 @@ export function redeemCode(
       return { success: false, message: '兑换码关联的套餐不存在' };
   }
 
-  // Optimistic lock: try to increment usage count atomically
-  if (!tryIncrementRedeemCodeUsage(code, userId)) {
-    return { success: false, message: '兑换码已达使用上限' };
-  }
+  // Consuming the code and crediting the user commit together. Before, a
+  // crash or a failed credit between the two left the code used up with
+  // nothing applied, and hasUserRedeemedCode then blocked any retry.
+  let result: { success: boolean; message: string };
+  try {
+    result = runInImmediateTransaction(() => {
+      // Optimistic lock: try to increment usage count atomically
+      if (!tryIncrementRedeemCodeUsage(code, userId)) {
+        throw new RedeemRejected('兑换码已达使用上限');
+      }
 
-  // Apply redeem code
-  if (rc.type === 'balance') {
-    const amount = rc.value_usd!;
-    adjustUserBalance(
-      userId,
-      amount,
-      'redeem',
-      `兑换码充值: ${code}`,
-      'redeem_code',
-      code,
-      null,
-      `redeem_${code}_${userId}`,
-      {
-        source: 'redeem_code',
-        operatorType: 'user',
-        notes: `兑换码充值: ${code}`,
-        allowNegative: false,
-      },
-    );
-    invalidateUserBillingCache(userId);
-    logBillingAudit('code_redeemed', userId, null, {
-      code,
-      type: 'balance',
-      amount,
+      // Apply redeem code
+      if (rc.type === 'balance') {
+        const amount = rc.value_usd!;
+        adjustUserBalance(
+          userId,
+          amount,
+          'redeem',
+          `兑换码充值: ${code}`,
+          'redeem_code',
+          code,
+          null,
+          `redeem_${code}_${userId}`,
+          {
+            source: 'redeem_code',
+            operatorType: 'user',
+            notes: `兑换码充值: ${code}`,
+            allowNegative: false,
+          },
+        );
+        logBillingAudit('code_redeemed', userId, null, {
+          code,
+          type: 'balance',
+          amount,
+        });
+        return {
+          success: true,
+          message: `成功充值 $${amount.toFixed(2)}`,
+        };
+      }
+
+      if (rc.type === 'subscription') {
+        const planId = rc.plan_id!;
+        const plan = getBillingPlan(planId)!;
+
+        assignPlan(userId, planId, userId, rc.duration_days ?? undefined);
+        logBillingAudit('code_redeemed', userId, null, {
+          code,
+          type: 'subscription',
+          planId,
+          planName: plan.name,
+          durationDays: rc.duration_days,
+        });
+        return {
+          success: true,
+          message: `成功激活套餐「${plan.name}」`,
+        };
+      }
+
+      if (rc.type === 'trial') {
+        const days = rc.duration_days ?? 7;
+        if (!redeemTrial(userId, days)) {
+          throw new RedeemRejected('无法激活试用（未找到可用套餐）');
+        }
+        logBillingAudit('code_redeemed', userId, null, {
+          code,
+          type: 'trial',
+          trialDays: days,
+        });
+        return {
+          success: true,
+          message: `成功激活 ${days} 天试用`,
+        };
+      }
+
+      throw new RedeemRejected('未知兑换码类型');
     });
-    return {
-      success: true,
-      message: `成功充值 $${amount.toFixed(2)}`,
-    };
-  }
-
-  if (rc.type === 'subscription') {
-    const planId = rc.plan_id!;
-    const plan = getBillingPlan(planId)!;
-
-    assignPlan(userId, planId, userId, rc.duration_days ?? undefined);
-    logBillingAudit('code_redeemed', userId, null, {
-      code,
-      type: 'subscription',
-      planId,
-      planName: plan.name,
-      durationDays: rc.duration_days,
-    });
-    return {
-      success: true,
-      message: `成功激活套餐「${plan.name}」`,
-    };
-  }
-
-  if (rc.type === 'trial') {
-    const days = rc.duration_days ?? 7;
-    if (!redeemTrial(userId, days)) {
-      return { success: false, message: '无法激活试用（未找到可用套餐）' };
+  } catch (error) {
+    if (error instanceof RedeemRejected) {
+      return { success: false, message: error.message };
     }
-    logBillingAudit('code_redeemed', userId, null, {
-      code,
-      type: 'trial',
-      trialDays: days,
-    });
-    return {
-      success: true,
-      message: `成功激活 ${days} 天试用`,
-    };
+    throw error;
   }
-
-  return { success: false, message: '未知兑换码类型' };
+  invalidateUserBillingCache(userId);
+  return result;
 }
+
+class RedeemRejected extends Error {}
 
 /**
  * Extend or create a trial period for a user's current subscription.
