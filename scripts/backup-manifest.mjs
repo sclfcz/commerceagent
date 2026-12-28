@@ -24,18 +24,26 @@ if (!dataDirArg) {
 }
 
 const dataDir = path.resolve(dataDirArg);
-const presentComponents = MANAGED_BACKUP_COMPONENTS.filter((component) =>
+// Workspace Memory (PGlite) is only managed by a backup that captured it.
+// Leaving it out of `managedComponents` otherwise keeps an authoritative
+// restore from deleting the live memory store it never snapshotted.
+const OPTIONAL_BACKUP_COMPONENTS = ['memory-pg'];
+const isStagedDir = (component) =>
   fs
     .statSync(path.join(dataDir, component), { throwIfNoEntry: false })
-    ?.isDirectory(),
-);
+    ?.isDirectory();
+const managedComponents = [
+  ...MANAGED_BACKUP_COMPONENTS,
+  ...OPTIONAL_BACKUP_COMPONENTS.filter(isStagedDir),
+];
+const presentComponents = managedComponents.filter(isStagedDir);
 
 fs.writeFileSync(
   path.join(dataDir, 'backup-manifest.json'),
   `${JSON.stringify(
     {
       formatVersion: 2,
-      managedComponents: MANAGED_BACKUP_COMPONENTS,
+      managedComponents,
       presentComponents,
       excludedTransientComponents: ['ipc', 'env', 'streaming-buffer', 'logs'],
     },

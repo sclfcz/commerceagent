@@ -20,6 +20,8 @@ const MANAGED_BACKUP_COMPONENTS = [
   'builtin-skills',
   'db',
 ];
+// Managed only by backups that captured them (see backup-manifest.mjs).
+const OPTIONAL_BACKUP_COMPONENTS = ['memory-pg'];
 const TAR_LISTING_BUFFER_LIMIT = 64 * 1024 * 1024;
 
 function usage() {
@@ -270,11 +272,16 @@ function readBackupManifest(stagedDataDir) {
   ) {
     throw new Error('Unsupported or malformed backup manifest');
   }
-  const allowed = new Set(MANAGED_BACKUP_COMPONENTS);
+  const allowed = new Set([
+    ...MANAGED_BACKUP_COMPONENTS,
+    ...OPTIONAL_BACKUP_COMPONENTS,
+  ]);
   const managedComponents = [...new Set(parsed.managedComponents)];
   const presentComponents = [...new Set(parsed.presentComponents)];
   if (
-    managedComponents.length !== MANAGED_BACKUP_COMPONENTS.length ||
+    MANAGED_BACKUP_COMPONENTS.some(
+      (value) => !managedComponents.includes(value),
+    ) ||
     managedComponents.some(
       (value) => typeof value !== 'string' || !allowed.has(value),
     ) ||
@@ -369,7 +376,10 @@ function cleanupOrphanedRestoreStagingDirs(parentDir, excludeStageRoot) {
     return;
   }
   for (const entry of entries) {
-    if (!entry.isDirectory() || !entry.name.startsWith('.commerceagent-restore-'))
+    if (
+      !entry.isDirectory() ||
+      !entry.name.startsWith('.commerceagent-restore-')
+    )
       continue;
     const orphan = path.join(parentDir, entry.name);
     if (excludeStageRoot && orphan === excludeStageRoot) continue;

@@ -258,6 +258,26 @@ backup: ## 备份运行时数据到 commerceagent-backup-{date}.tar.gz
 	node scripts/sqlite-snapshot.mjs \
 	  "$(RUNTIME_DATA_DIR)/db/messages.db" \
 	  "$$TMP_ROOT/data/db/messages.db"; \
+	MEMORY_PG_DIR="$(RUNTIME_DATA_DIR)/memory-pg"; \
+	if [ -d "$$MEMORY_PG_DIR" ]; then \
+	  if [ -e "$$MEMORY_PG_DIR/postmaster.pid" ]; then \
+	    if [ "$${BACKUP_SKIP_MEMORY_PG:-}" = "1" ]; then \
+	      echo "⚠️  Workspace Memory（memory-pg）正在使用，已按 BACKUP_SKIP_MEMORY_PG=1 跳过；恢复本备份不会改动现有记忆库"; \
+	    else \
+	      echo "❌ Workspace Memory（memory-pg）正在被服务使用，无法做一致性快照。"; \
+	      echo "   请先 make stop 再备份；若服务已停止，说明上次异常退出留下了 memory-pg/postmaster.pid，确认无进程使用后删除它。"; \
+	      echo "   如需只备份其余数据，使用 make backup BACKUP_SKIP_MEMORY_PG=1。"; \
+	      exit 1; \
+	    fi; \
+	  else \
+	    echo "📦 正在复制 Workspace Memory（PGlite，服务已停止）..."; \
+	    mkdir -p "$$TMP_ROOT/data/memory-pg"; \
+	    cp -a "$$MEMORY_PG_DIR/." "$$TMP_ROOT/data/memory-pg/"; \
+	  fi; \
+	fi; \
+	if [ -n "$${MEMORY_DATABASE_URL:-}" ]; then \
+	  echo "ℹ️  MEMORY_DATABASE_URL 已设置：外部 PostgreSQL 中的 Workspace Memory 不在本备份内，请用 pg_dump 单独备份"; \
+	fi; \
 	for DIR in config groups sessions skills mcp-servers plugins memory avatars extra builtin-skills; do \
 	  if [ -d "$(RUNTIME_DATA_DIR)/$$DIR" ]; then \
 	    mkdir -p "$$TMP_ROOT/data/$$DIR"; \
