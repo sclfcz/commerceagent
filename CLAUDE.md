@@ -396,3 +396,10 @@ git diff --check
 - **信任感**：关键页（定价/登录/申请）放置 `.ecom-trust-row`（支付安全、隐私、售后、审计等）。
 - **品牌感**：hero 区可用 `.ecom-hero-glow` 品牌光晕；正文 line-length ≤ 80 字符；避免"一眼 AI"的默认撞色（如奶油底+陶土橙）与单一词高亮。
 - 设计决策参考 `.agents/skills/frontend-design/SKILL.md`（官方 Anthropic frontend-design，Apache-2.0）。
+
+## 11. 本地个人目录
+
+`面试准备/` 与 `happyclaw-resume-skill/` 已在 `.gitignore` 中排除，属于本地个人材料，
+不属于产品代码、文档或测试资产，**不要提交、不要在工程文档中引用其内容**。
+
+该目录内的结论不得反向写回本文件的工程章节。

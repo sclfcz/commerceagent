@@ -1,6 +1,7 @@
 # Dependencies
 node_modules/
 happyclaw-resume-skill/
+面试准备/
 
 # Build output
 dist/
