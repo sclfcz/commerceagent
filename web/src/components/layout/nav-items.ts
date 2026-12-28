@@ -4,6 +4,7 @@ import {
   Bot,
   Puzzle,
   BarChart3,
+  Brain,
   Wallet,
   Settings,
   Building2,
@@ -38,6 +39,7 @@ export const baseNavItems: NavItem[] = [
   },
   { path: '/capabilities', icon: Puzzle, label: '运营能力' },
   { path: '/tasks', icon: Clock4, label: '任务中心' },
+  { path: '/memory', icon: Brain, label: '记忆', hideOnMobile: true },
   {
     path: '/usage',
     icon: BarChart3,
