@@ -5,6 +5,7 @@
 import fs from 'fs';
 import path from 'path';
 import type { Readable } from 'stream';
+import { StringDecoder } from 'string_decoder';
 
 import { getSystemSettings } from './runtime-config.js';
 import { logger } from './logger.js';
@@ -101,13 +102,25 @@ export function createStdoutParserState(): StdoutParserState {
   };
 }
 
+/**
+ * Pipe chunks can split a multi-byte UTF-8 character (CJK text) at the
+ * boundary. Decoding each chunk on its own turns it into U+FFFD while the
+ * JSON still parses, so the corruption is silent. StringDecoder carries the
+ * partial bytes over to the next chunk.
+ */
+export function createChunkDecoder(): (data: Buffer | string) => string {
+  const decoder = new StringDecoder('utf8');
+  return (data) => (typeof data === 'string' ? data : decoder.write(data));
+}
+
 export function attachStdoutHandler(
   stream: Readable,
   state: StdoutParserState,
   opts: StdoutParserOptions,
 ): void {
-  stream.on('data', (data) => {
-    const chunk = data.toString();
+  const decoder = createChunkDecoder();
+  stream.on('data', (data: Buffer | string) => {
+    const chunk = decoder(data);
 
     // Always accumulate for logging
     if (!state.stdoutTruncated) {
@@ -304,8 +317,9 @@ export function attachStderrHandler(
   /** Log context key: { container: folder } or { host: folder } */
   logContext: Record<string, string>,
 ): void {
-  stream.on('data', (data) => {
-    const chunk = data.toString();
+  const decoder = createChunkDecoder();
+  stream.on('data', (data: Buffer | string) => {
+    const chunk = decoder(data);
     // Runner-side operational failures are prefixed so they survive the
     // debug-level default; without this they are invisible in production
     // (observed: every workspace-memory snapshot failure was dropped).

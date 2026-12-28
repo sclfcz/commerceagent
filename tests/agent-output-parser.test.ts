@@ -477,3 +477,38 @@ describe('attachStdoutHandler — framed output parsing (marker collision)', () 
     expect(out[1].newSessionId).toBe('sid-xyz');
   });
 });
+
+describe('attachStdoutHandler — UTF-8 split across pipe chunks', () => {
+  test('keeps a CJK character whose bytes span two chunks', async () => {
+    const S = '---COMMERCEAGENT_OUTPUT_START---';
+    const E = '---COMMERCEAGENT_OUTPUT_END---';
+    const text = '退款已受理，请耐心等待';
+    const bytes = Buffer.from(
+      `${S}\n${JSON.stringify({ status: 'success', result: text })}\n${E}\n`,
+      'utf8',
+    );
+    // Cut inside the 3-byte encoding of the first CJK character.
+    const cut = bytes.indexOf(Buffer.from('退', 'utf8')) + 1;
+
+    const stream = new PassThrough();
+    const state = createStdoutParserState();
+    const collected: ContainerOutput[] = [];
+    attachStdoutHandler(stream, state, {
+      groupName: 'test',
+      label: 'Test',
+      resetTimeout: () => {},
+      onOutput: async (o) => {
+        collected.push(o);
+      },
+    });
+    stream.write(bytes.subarray(0, cut));
+    stream.write(bytes.subarray(cut));
+    stream.end();
+    await new Promise((r) => setTimeout(r, 10));
+    await state.outputChain;
+
+    expect(collected).toHaveLength(1);
+    expect(collected[0].result).toBe(text);
+    expect(state.stdout).not.toContain('\uFFFD');
+  });
+});
