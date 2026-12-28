@@ -85,3 +85,6 @@ desktop/.metadata_never_index
 /benchmarks/results/
 /benchmarks/*.local.yaml
 /benchmarks/*.local.json
+
+# Local skill bundles
+ego-browser-skill.zip
