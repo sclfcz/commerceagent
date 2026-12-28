@@ -296,7 +296,7 @@ fixture MCP 的 `search_policy.market/topic` 和 `list_products.category` 在 `t
 
 每条用例有一份固定的 `benchmarks/references/{dev,holdout}/*.json` 标准答案和调用计划，包含明确的取值、证据及原始 case/fixture hash。测试在本地真实 fixture 上执行计划后检查全部断言，并对字段、金额、单位、证据、参数、次数、禁止结论和最终状态做变异。`npm run bench:selftest` 使用本地假模型服务执行真实隔离服务/Runner、fixture MCP、采集、独立复评和报告流程，不调用真实模型，也不消耗 holdout 运行次数；`npm run bench:selftest -- --cases-only --all` 只做 oracle 与变异自检。真实 `bench:run` 在调用模型前自动自检所选用例并保存 `case-selftest.json`。
 
-`CLAUDE.md` 的“Agent 工具权限保持开放；不要虚构只读或受限工具模式”仍适用于产品工作区。用户明确授权的独立 benchmark 是实验例外：仅由宿主机 `COMMERCEAGENT_BENCHMARK_MODE=1` 开启，禁用 SDK 内建工具，并移除包括产品记忆 MCP 在内的非 fixture MCP；普通工作区没有这种产品模式。
+`CLAUDE.md` 的“Agent 工具权限默认开放，Agent Profile 不提供只读或受限工具模式”仍适用于产品工作区。用户明确授权的独立 benchmark 是实验例外：仅由宿主机 `COMMERCEAGENT_BENCHMARK_MODE=1` 开启，禁用 SDK 内建工具，并移除包括产品记忆 MCP 在内的非 fixture MCP；普通工作区没有这种产品模式。
 
 失败复核命令为 `npm run bench:review -- RUN_DIRECTORY`。它重新验证固定参考答案，逐条在隔离 fixture 中复放原始调用并比较结果/最终状态，再写入不可覆盖的私有 `failure-review.<hash>.json`。分类为 `model_error`、`case_or_assertion_error`、`fixture_error`；参考答案失败、源码契约漂移、fixture 响应无法复放、测量证据无效，或旧工具 schema 无法让模型发现正确查询值而产生空结果时，都不能归因于模型。该复核不调用真实模型，不修改评分或原始结果。
 

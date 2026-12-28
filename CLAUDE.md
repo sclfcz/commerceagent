@@ -152,7 +152,9 @@ Host 模式没有 `maxConcurrentHostProcesses`。旧客户端提交该字段时�
 
 规则：
 
-- Agent 工具权限保持开放；不要虚构只读或受限工具模式。
+- Agent 工具权限默认开放；Agent Profile 不提供只读或受限工具模式。唯一允许的工具屏蔽是
+  组织能力授权层：按组织登记的能力和成员岗位授权屏蔽业务工具，规则见
+  `docs/tenant-org-and-agent-identity-design.md`。不得在其他层另行限制工具。
 - 宿主机 Skills 由 `runtime_policy.skills.host` 独立选择，不能通过
   `host_claude` 开关隐式获得。
 - 工作区 `CLAUDE.md`、项目 `.claude/skills` 和项目 MCP 属于项目上下文层。
