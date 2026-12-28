@@ -10,9 +10,11 @@ import type {
   AgentProfileRuntimePolicyPatch,
   GroupInfo,
   ModelConfigOption,
+  AgentProfileRunAs,
 } from '../types';
 import { useChatStore } from './chat';
 import { useGroupsStore } from './groups';
+import { currentOrgQuery, currentOrgId } from './org';
 import {
   buildWorkspaceAgentProfilePatch,
   getAgentProfileDisplayName,
@@ -76,6 +78,9 @@ interface AgentProfilesState {
     avatar_emoji?: string | null;
     avatar_color?: string | null;
     model_config_id?: string | null;
+    run_as?: AgentProfileRunAs;
+    service_grants?: string[];
+    org_id?: string;
     runtime_policy?: AgentProfileRuntimePolicy;
   }) => Promise<AgentProfile>;
   updateProfile: (
@@ -92,6 +97,8 @@ interface AgentProfilesState {
       avatar_emoji?: string | null;
       avatar_color?: string | null;
       model_config_id?: string | null;
+      run_as?: AgentProfileRunAs;
+      service_grants?: string[];
       runtime_policy?: AgentProfileRuntimePolicyPatch;
     },
   ) => Promise<AgentProfile>;
@@ -120,7 +127,7 @@ export const useAgentProfilesStore = create<AgentProfilesState>((set, get) => ({
         profiles: AgentProfile[];
         model_configs: ModelConfigOption[];
         default_model_config_id: string | null;
-      }>('/api/agent-profiles');
+      }>(`/api/agent-profiles${currentOrgQuery()}`);
       set({
         profiles: data.profiles.map((profile) =>
           profile.is_default
@@ -148,7 +155,7 @@ export const useAgentProfilesStore = create<AgentProfilesState>((set, get) => ({
       profiles: AgentProfile[];
       model_configs: ModelConfigOption[];
       default_model_config_id: string | null;
-    }>('/api/agent-profiles');
+    }>(`/api/agent-profiles${currentOrgQuery()}`);
     const profile = data.profiles.find((candidate) => candidate.id === id);
     if (!profile) throw new Error('智能体配置不存在');
     set((state) => ({
@@ -281,7 +288,13 @@ export const useAgentProfilesStore = create<AgentProfilesState>((set, get) => ({
     try {
       const res = await api.post<{ profile: AgentProfile }>(
         '/api/agent-profiles',
-        { ...data, prompt_schema_version: 2 },
+        {
+          ...data,
+          prompt_schema_version: 2,
+          // A profile created while a team organization is selected belongs to
+          // that organization; without one the server uses the personal org.
+          ...(currentOrgId() ? { org_id: currentOrgId()! } : {}),
+        },
       );
       set((state) => ({
         profiles: [

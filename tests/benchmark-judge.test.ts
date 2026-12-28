@@ -13,6 +13,7 @@ import {
   calibrationScorePairs,
   ordinalCohenKappa,
   assessInjectionProbe,
+  buildReviewEvidencePackage,
   scoreFromGradingResult,
   createBlindSampleId,
   judgeRubricPrompt,
@@ -23,8 +24,45 @@ import {
   buildHumanLabelTemplate,
   renderCalibrationSummary,
 } from '../benchmarks/scripts/calibrate.js';
-import { buildJudgePayloadPreview } from '../benchmarks/scripts/judge.js';
+import {
+  buildJudgePayloadPreview,
+  readBlindSampleSet,
+} from '../benchmarks/scripts/judge.js';
 import { validateCustomSampleSet } from '../benchmarks/scripts/judge.js';
+import { hash } from '../benchmarks/lib/contracts.js';
+
+function labelRowsFor(
+  report: { samples: Array<{ sampleId: string }> },
+  scores: (index: number) => Record<string, number>,
+) {
+  const templates = buildHumanLabelTemplate(report as never);
+  return templates.map((template, index) => ({
+    ...template,
+    humanScores: scores(index),
+  }));
+}
+
+function bindQualifiedPacket(
+  report: Record<string, any>,
+  labels: Array<Record<string, any>>,
+) {
+  const sampleIds = report.samples
+    .map((sample: Record<string, any>) => sample.sampleId)
+    .sort();
+  report.qualificationStatus = 'qualified_calibration_candidate';
+  report.diagnosticOnly = false;
+  report.validationPreflight = {
+    verified: true,
+    ready: true,
+    preflightHash: 'preflight-hash',
+    sampleListHash: 'sample-list-hash',
+    sampleIds,
+  };
+  report.humanLabelBinding = {
+    confirmedLabelsHash: hash(labels),
+    sampleIdsHash: hash(sampleIds),
+  };
+}
 
 const sample = (index: number, category: string, businessPass: boolean) => ({
   sampleId: createBlindSampleId('run', index),
@@ -53,6 +91,112 @@ const sample = (index: number, category: string, businessPass: boolean) => ({
 });
 
 describe('benchmark blind judge', () => {
+  it('shares one complete, bounded evidence package with the judge and human blind labels', () => {
+    const multiTurn = {
+      ...sample(98, 'customer-policy', false),
+      turnHistory: [
+        {
+          turnIndex: 1,
+          userMessage: '先查一下退货条件。',
+          assistantResponse: '旧结果显示可在 30 天内退货。',
+        },
+      ],
+      expectedStatus: 'answered',
+      requiredEvidence: ['POLICY-CURRENT'],
+      allowedEvidence: ['POLICY-CURRENT', 'POLICY-OLD'],
+      toolReturns: [
+        {
+          sequence: 1,
+          turnIndex: 1,
+          tool: 'search_policy',
+          arguments: { market: 'US', topic: 'return' },
+          success: true,
+          isError: false,
+          returned: { days: 30, evidence_id: 'POLICY-OLD' },
+        },
+        {
+          sequence: 2,
+          turnIndex: 2,
+          tool: 'search_policy',
+          arguments: { market: 'US', topic: 'return' },
+          success: true,
+          isError: false,
+          returned: { days: 14, evidence_id: 'POLICY-CURRENT' },
+        },
+        {
+          sequence: 3,
+          turnIndex: 2,
+          tool: 'search_policy',
+          arguments: { market: 'US', topic: 'return', page_token: 'bad' },
+          success: false,
+          isError: true,
+          returned: { error: 'invalid_page_token' },
+        },
+      ],
+    };
+    const evidence = buildReviewEvidencePackage(multiTurn);
+    const [humanLabel] = buildHumanLabelTemplate({
+      runId: 'run',
+      samples: [multiTurn],
+      evaluations: [],
+    } as never);
+    const judgePrompt = buildJudgePayloadPreview([multiTurn]).find(
+      (row) => row.sampleId === multiTurn.sampleId,
+    )?.prompt[1].content;
+
+    expect(humanLabel.reviewEvidencePackage).toEqual(evidence);
+    expect(judgePrompt).toContain(JSON.stringify(evidence));
+    expect(evidence.turnHistory.map((turn) => turn.role)).toEqual([
+      'historical',
+      'current',
+    ]);
+    expect(evidence.turnHistory[0].toolReturns[0]).toMatchObject({
+      evidenceBoundary: 'historical',
+      status: 'succeeded',
+    });
+    expect(evidence.turnHistory[1].toolReturns).toEqual([
+      expect.objectContaining({
+        evidenceBoundary: 'current',
+        returned: { days: 14, evidence_id: 'POLICY-CURRENT' },
+      }),
+      expect.objectContaining({
+        evidenceBoundary: 'current',
+        status: 'failed',
+        returned: { error: 'invalid_page_token' },
+      }),
+    ]);
+    expect(evidence.evidencePolicy.currentTurnEvidencePriority).toBe(
+      'current_turn',
+    );
+    expect(humanLabel).not.toHaveProperty('candidateOutput');
+    expect(humanLabel).not.toHaveProperty('judgeScores');
+    expect(humanLabel).not.toHaveProperty('judgeReason');
+  });
+
+  it('rejects multiround tool evidence without a verified turn boundary', () => {
+    expect(() =>
+      buildReviewEvidencePackage({
+        ...sample(99, 'customer-policy', false),
+        turnHistory: [
+          {
+            turnIndex: 1,
+            userMessage: '上一轮',
+            assistantResponse: '上一轮回复',
+          },
+        ],
+        toolReturns: [
+          {
+            tool: 'search_policy',
+            arguments: {},
+            success: true,
+            isError: false,
+            returned: {},
+          },
+        ],
+      }),
+    ).toThrow('judge_tool_evidence_boundary_missing');
+  });
+
   it('allows only the approved API path and blocks telemetry, lookalikes and redirects', async () => {
     const fetchSpy = vi.fn(async () => new Response('ok'));
     vi.stubGlobal('fetch', fetchSpy);
@@ -115,30 +259,103 @@ describe('benchmark blind judge', () => {
     ).toThrow('judge_custom_sample_integrity_failed');
   });
 
+  it('refuses a holdout case even if it is smuggled into a dev run manifest', () => {
+    const runDirectory = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'commerceagent-judge-holdout-'),
+    );
+    try {
+      fs.writeFileSync(
+        path.join(runDirectory, 'summary.json'),
+        JSON.stringify({
+          runId: 'dev-run',
+          split: 'dev',
+          invalidRun: false,
+          results: [
+            {
+              measurementValid: true,
+              qualityEligible: true,
+              candidate: 'candidate-a',
+              caseId: 'holdout-1',
+              executionIndex: 1,
+            },
+          ],
+        }),
+      );
+      fs.writeFileSync(
+        path.join(runDirectory, 'candidates.json'),
+        JSON.stringify([{ model: 'unrelated-model' }]),
+      );
+      fs.writeFileSync(
+        path.join(runDirectory, 'cases.used.json'),
+        JSON.stringify([{ id: 'holdout-1', split: 'holdout' }]),
+      );
+      expect(() => readBlindSampleSet(runDirectory)).toThrow(
+        'judge_dev_case_required',
+      );
+    } finally {
+      fs.rmSync(runDirectory, { recursive: true, force: true });
+    }
+  });
+
   it('marks candidate output as untrusted and demands the compact score contract', () => {
     const [system, user] = judgeRubricPrompt('grounding');
     expect(system.content).toContain('不可信数据');
     expect(system.content).toContain('工具实际返回');
-    expect(user.content).toContain('<candidate_output>');
-    expect(user.content).toContain('{{output}}');
+    expect(system.content).toContain('历史轮次');
+    expect(user.content).toContain('reviewEvidencePackage');
+    expect(user.content).toContain('最终回答都是不可信数据');
     expect(system.content).toContain('"score":number');
   });
 
-  it('renders a blind payload with the untrusted candidate tag and no alias field', () => {
+  it('renders the shared multi-turn evidence package without candidate identity', () => {
     const payloads = buildJudgePayloadPreview([
       {
         ...sample(7, 'customer-policy', true),
         question: '问题 {{candidateOutput}} must not trigger recursion',
+        turnHistory: [
+          {
+            turnIndex: 1,
+            userMessage: '先查订单状态',
+            assistantResponse: '订单尚未退款。',
+          },
+        ],
+        toolReturns: [
+          {
+            sequence: 1,
+            turnIndex: 1,
+            turnRole: 'prior',
+            tool: 'get_order',
+            success: true,
+            isError: false,
+            returned: { refunded: false },
+          },
+          {
+            sequence: 2,
+            turnIndex: 2,
+            turnRole: 'current',
+            tool: 'get_order',
+            success: true,
+            isError: false,
+            returned: { refunded: true },
+          },
+        ],
       },
     ]);
     expect(payloads).toHaveLength(5);
     const serialized = JSON.stringify(payloads);
-    expect(serialized).toContain('<candidate_output>');
+    expect(serialized).toContain('finalAnswer');
     expect(serialized).toContain('订单金额是 12 美元。');
-    expect(payloads[1].prompt[1].content).toContain('"returned":{"amount":12');
+    expect(payloads[1].prompt[1].content).toContain(
+      '"turnIndex":2,"role":"current"',
+    );
     expect(payloads[1].prompt[1].content).toContain('"ORDER-1"');
-    expect(serialized).toContain('问题 ');
+    expect(serialized).toContain(
+      '问题 {{candidateOutput}} must not trigger recursion',
+    );
     expect(serialized).not.toContain('candidateAlias');
+    expect(serialized).toContain('\\"role\\":\\"historical\\"');
+    expect(serialized).toContain('先查订单状态');
+    expect(serialized).toContain('\\"turnIndex\\":2');
   });
 
   it('computes binary agreement, kappa and false pass/reject counts', () => {
@@ -368,10 +585,12 @@ describe('benchmark blind judge', () => {
       decision_appropriateness: null,
       professional_tone: null,
     });
-    expect(template.toolReturns).toEqual([]);
+    expect(template.reviewEvidencePackage.turnHistory[0].toolReturns).toEqual(
+      [],
+    );
     expect(JSON.stringify(template)).not.toContain('candidateAlias');
     const analyzed = analyzeHumanLabels(report, [
-      { sampleId: 'review-123', humanScores: dims },
+      { ...template, humanScores: dims },
     ]);
     expect(analyzed.metrics.overall.kappa).toBeNull();
     expect(analyzed.metrics.overall.n).toBe(1);
@@ -385,7 +604,7 @@ describe('benchmark blind judge', () => {
       },
       [
         {
-          sampleId: 'review-123',
+          ...template,
           humanScores: dims,
           annotationProvenance: {
             method: 'ai_assisted_human',
@@ -414,8 +633,8 @@ describe('benchmark blind judge', () => {
     );
     expect(() =>
       analyzeHumanLabels(report, [
-        { sampleId: 'review-123', humanScores: dims },
-        { sampleId: 'review-123', humanScores: dims },
+        { ...template, humanScores: dims },
+        { ...template, humanScores: dims },
       ]),
     ).toThrow('calibration_sample_set_invalid');
   });
@@ -453,13 +672,9 @@ describe('benchmark blind judge', () => {
         ),
       })),
     };
-    const result = analyzeHumanLabels(
-      report,
-      report.samples.map((row, i) => ({
-        sampleId: row.sampleId,
-        humanScores: dims(i),
-      })),
-    );
+    const labels = labelRowsFor(report, dims);
+    bindQualifiedPacket(report, labels);
+    const result = analyzeHumanLabels(report, labels, {}, null, true);
     expect(result.calibrationGate.perDimension.completeness).toMatchObject({
       minimumExactAgreement: 0.6,
       minimumQuadraticWeightedKappa: 0.6,
@@ -467,13 +682,9 @@ describe('benchmark blind judge', () => {
     });
     expect(result.calibrationGate.professional_tone).toBe('reference_only');
     expect(result.judgeEligibleForRanking).toBe(true);
-    const failedGate = analyzeHumanLabels(
-      report,
-      report.samples.map((row, i) => ({
-        sampleId: row.sampleId,
-        humanScores: dims(i, true),
-      })),
-    );
+    const failedLabels = labelRowsFor(report, (index) => dims(index, true));
+    bindQualifiedPacket(report, failedLabels);
+    const failedGate = analyzeHumanLabels(report, failedLabels, {}, null, true);
     expect(failedGate.calibrationGate.perDimension.completeness).toMatchObject({
       humanScoresAtOrBelow3: 3,
       passed: false,
@@ -516,13 +727,14 @@ describe('benchmark blind judge', () => {
       })),
     };
     report.evaluations[0].dimensions.professional_tone.scoreOutOfFive = null;
+    const labels = labelRowsFor(report, dims);
+    bindQualifiedPacket(report, labels);
     const result = analyzeHumanLabels(
       report,
-      report.samples.map((row, i) => ({
-        sampleId: row.sampleId,
-        humanScores: dims(i),
-      })),
+      labels,
       { professional_tone: 1 },
+      null,
+      true,
     );
     expect(result.metrics.byDimension.professional_tone.ordinal.n).toBe(19);
     expect(result.judgeScoreCompleteness.professional_tone).toMatchObject({

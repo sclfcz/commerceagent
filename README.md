@@ -560,6 +560,8 @@ Claude Code，并把实际版本写入
 
 运行 `make backup` 创建一致性归档。在目标实例停止服务后运行 `make restore FILE=<备份文件>`。不要在服务运行时直接复制 SQLite 文件。
 
+Workspace Memory 默认存放在 `data/memory-pg/`（PGlite）。PGlite 打开时无法做一致性复制，所以归档要包含记忆库，需要先 `make stop` 再备份；服务运行时 `make backup` 会拒绝执行。只备份其余数据可以用 `make backup BACKUP_SKIP_MEMORY_PG=1`，用这种归档恢复时不会改动目标实例现有的记忆库。设置了 `MEMORY_DATABASE_URL` 时，记忆存放在外部 PostgreSQL，请用 `pg_dump` 单独备份。
+
 </details>
 
 <details>

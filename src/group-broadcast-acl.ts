@@ -2,8 +2,11 @@ import {
   getAgent,
   getChannelMount,
   getJidsByFolder,
+  getOrgStore,
   getRegisteredGroup,
+  readResourceOrgId,
 } from './db.js';
+import { isPersonalOrgId } from './org-acl.js';
 import {
   hasBoundWorkspaceReference,
   resolveBoundWorkspaceJid,
@@ -42,7 +45,20 @@ export function getGroupAllowedUserIds(chatJid: string): Set<string> | null {
   const attributionGroup =
     (boundJid ? getRegisteredGroup(boundJid) : null) ?? group;
 
-  let ownerId: string | null = attributionGroup.created_by ?? null;
+  const attributionJid = boundJid ?? baseChatJid;
+  const orgId = readResourceOrgId('group', attributionJid);
+  if (orgId && !isPersonalOrgId(orgId)) {
+    const audience = getOrgStore().listActiveOrgMemberIdsWithPermission(
+      orgId,
+      'workspace.use',
+    );
+    return audience.length ? new Set(audience) : null;
+  }
+
+  let ownerId: string | null =
+    attributionGroup.created_by ??
+    (orgId ? getOrgStore().getOrganization(orgId)?.owner_user_id : null) ??
+    null;
   // Folder fallback is compatibility-only for genuinely unbound legacy IM
   // rows. Once a binding resolves, an ownerless target must fail closed rather
   // than borrowing the channel row's original owner.

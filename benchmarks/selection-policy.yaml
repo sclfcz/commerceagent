@@ -1,5 +1,5 @@
 schema_version: 1
-status: template
+status: confirmed
 selection_object: 'Profile variant; then identity-verified candidate model'
 primary_metric: 'Task completion rate: businessPass among quality-eligible attempts'
 constraints:
@@ -10,5 +10,5 @@ tie_break_rule: 'Lower known cost per successful task, then lower cold logical l
 multiple_comparisons:
   method: holm
   primary_comparison: ''
-confirmed_by: ''
-confirmed_at: ''
+confirmed_by: project-owner
+confirmed_at: '2026-11-02'

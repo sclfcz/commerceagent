@@ -39,3 +39,36 @@ candidates:
     cache_write: 0.125
     reasoning: 0.5
     source: https://dev.opencode.ai/v2/docs/console/go/ (official OpenCode Go Messages endpoint price table; global service; checked 2026-10-14; reasoning priced at output rate per assumption)
+  candidate-go1:
+    effective_date: 2026-11-17
+    currency: USD
+    billing_region: global
+    model_fingerprint: 0fe8d545ada037ab7d931dac5e7cdf04c8ec214c32f1f5a4e3ab0321fbfc5dd5
+    input: 0.3
+    output: 1.2
+    cache_read: 0.06
+    cache_write: null
+    reasoning: 1.2
+    source: https://opencode.ai/docs/go/ (OpenCode Go Anthropic Messages price table, minimax-m3 tier <=512K tokens, USD per 1M tokens; cache write not published; reasoning priced at output rate per assumption; checked 2026-11-17)
+  candidate-go2:
+    effective_date: 2026-11-17
+    currency: USD
+    billing_region: global
+    model_fingerprint: f37544d98f9c30416c5c4fa3306b932005d517bc75db50c63838870a16fdf24e
+    input: 0.3
+    output: 1.2
+    cache_read: 0.006
+    cache_write: null
+    reasoning: 1.2
+    source: https://opencode.ai/docs/go/ (OpenCode Go OpenAI Chat Completions price table, deepseek-v4.1-flash; provider lists peak/off-peak rates 0.30/1.20/0.006 vs 0.15/0.60/0.003 - this entry records the PEAK rate so reported cost is an upper bound; cache write not published; reasoning priced at output rate per assumption; checked 2026-11-17)
+  candidate-go3:
+    effective_date: 2026-11-17
+    currency: USD
+    billing_region: global
+    model_fingerprint: 526e40002b979b108e2854245d6dcd923ea607b73d1fc3a5ec62405a9bebf698
+    input: 0.15
+    output: 0.5
+    cache_read: 0.03
+    cache_write: null
+    reasoning: 0.5
+    source: https://opencode.ai/docs/go/ (OpenCode Go OpenAI Chat Completions price table, glm-5.3-flash, USD per 1M tokens; cache write not published; reasoning priced at output rate per assumption; checked 2026-11-17)

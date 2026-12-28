@@ -35,6 +35,7 @@ import { detectImageMimeTypeFromBase64Strict } from './image-detector.js';
 import { pruneProcessedHistoryImagesInTranscript as pruneProcessedHistoryImagesInTranscriptFile } from './history-image-prune.js';
 import { createThinkingStrippedSession } from './thinking-strip.js';
 import { getChannelFromJid } from './channel-prefixes.js';
+import { resolveInputDisallowedTools } from './org-tool-policy.js';
 import {
   resolveAllowedTools,
   resolveAvailableBuiltInTools,
@@ -4208,7 +4209,7 @@ async function main(): Promise<void> {
         resumeAt,
         true,
         allowedToolsForInput(containerInput),
-        undefined,
+        resolveInputDisallowedTools(containerInput),
         promptImages,
         undefined,
         currentIpcMessages,
@@ -4448,7 +4449,7 @@ async function main(): Promise<void> {
             resumeAt,
             true,
             allowedToolsForInput(containerInput),
-            undefined,
+            resolveInputDisallowedTools(containerInput),
             undefined,
             'auto_continue',
             [],
@@ -4592,7 +4593,7 @@ async function main(): Promise<void> {
           resumeAt,
           true,
           allowedToolsForInput(containerInput),
-          undefined,
+          resolveInputDisallowedTools(containerInput),
           undefined,
           'truncation_continue',
           truncationIpcMessages,

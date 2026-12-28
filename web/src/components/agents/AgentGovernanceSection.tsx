@@ -161,7 +161,11 @@ export function AgentGovernanceSection({
                           </SelectTrigger>
                           <SelectContent>
                             {profiles
-                              .filter((profile) => profile.id !== selected.id)
+                              .filter(
+                                (profile) =>
+                                  profile.id !== selected.id &&
+                                  (profile.run_as ?? 'service') === 'service',
+                              )
                               .map((profile) => (
                                 <SelectItem key={profile.id} value={profile.id}>
                                   {profile.is_default

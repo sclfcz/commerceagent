@@ -4,16 +4,21 @@ import { useBillingStore } from '../../stores/billing';
 import { useScrollDirection } from '../../hooks/useScrollDirection';
 import { lightTap } from '../../hooks/useHaptic';
 import { filterNavItems } from './nav-items';
+import { useOrgStore } from '../../stores/org';
 
 export function BottomTabBar() {
   const location = useLocation();
   const scrollDir = useScrollDirection();
   const isCompact = scrollDir === 'down';
   const billingEnabled = useBillingStore((s) => s.billingEnabled);
+  const orgPermissions = useOrgStore((s) => s.current?.permissions);
 
   const navItems = useMemo(
-    () => filterNavItems(billingEnabled).filter((item) => !item.hideOnMobile),
-    [billingEnabled],
+    () =>
+      filterNavItems(billingEnabled, orgPermissions).filter(
+        (item) => !item.hideOnMobile,
+      ),
+    [billingEnabled, orgPermissions],
   );
 
   return (

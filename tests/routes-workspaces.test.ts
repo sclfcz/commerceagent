@@ -10,6 +10,7 @@ import {
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import Database from 'better-sqlite3';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'routes-workspaces-'));
 const tmpStoreDir = path.join(tmpDir, 'db');
@@ -30,7 +31,8 @@ vi.mock('../src/middleware/auth.ts', () => ({
   authMiddleware: async (c: any, next: any) => {
     c.set('user', {
       id: process.env.COMMERCEAGENT_TEST_USER_ID ?? 'routes-workspace-owner',
-      username: process.env.COMMERCEAGENT_TEST_USER_ID ?? 'routes-workspace-owner',
+      username:
+        process.env.COMMERCEAGENT_TEST_USER_ID ?? 'routes-workspace-owner',
       role: process.env.COMMERCEAGENT_TEST_USER_ROLE ?? 'member',
       permissions: [],
     });
@@ -96,6 +98,20 @@ describe('/api/workspaces canonical read routes', () => {
       created_by: OWNER_ID,
       is_home: false,
     });
+    const probe = new Database(path.join(tmpStoreDir, 'messages.db'), {
+      readonly: true,
+    });
+    try {
+      for (const table of ['registered_groups', 'workspaces']) {
+        expect(
+          probe
+            .prepare(`SELECT org_id FROM ${table} WHERE jid = ?`)
+            .get('web:canonical-owned'),
+        ).toEqual({ org_id: `personal:${OWNER_ID}` });
+      }
+    } finally {
+      probe.close();
+    }
     db.assignWorkspaceAgentProfile('canonical-owned', profile.id);
     db.setSession('canonical-owned', 'claude-canonical-main', '', {
       agentProfileId: profile.id,
@@ -115,6 +131,11 @@ describe('/api/workspaces canonical read routes', () => {
     const listRes = await routes.request('/', { method: 'GET' });
     expect(listRes.status).toBe(200);
     const listBody = await listRes.json();
+    expect(
+      listBody.workspaces.find(
+        (workspace: { jid: string }) => workspace.jid === 'web:canonical-owned',
+      ),
+    ).not.toHaveProperty('org_id');
     expect(listBody.workspaces).toContainEqual(
       expect.objectContaining({
         jid: 'web:canonical-owned',

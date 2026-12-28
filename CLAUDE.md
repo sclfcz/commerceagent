@@ -58,6 +58,7 @@ Agent Profile（身份、四段 Prompt、能力策略）
 | `src/distributed/`                 | 可选的分布式派发层：MySQL 租约认领、Outbox + RabbitMQ 唤醒、Redis 租户准入与 IM 连接持有权，默认关闭 |
 | `src/channel-mount-service.ts`     | 工作区/会话绑定和原生线程路由                                                                        |
 | `src/channel-reliability-store.ts` | Inbox、Turn、Outbox、Streaming Card 的持久状态机                                                     |
+| `src/customer-support.ts`          | 退款申请与转人工兜底的持久化、幂等和 IPC 结果                                                        |
 | `src/im-manager.ts`                | 多用户、多账号渠道连接池                                                                             |
 | `src/agent-capability-preview.ts`  | Agent 最终上下文和能力预览                                                                           |
 | `src/claude-context-resolver.ts`   | Claude 上下文、Skills 与来源解析                                                                     |
@@ -79,21 +80,22 @@ HTTP 路由位于 `src/routes/`，完整模块索引见 `docs/API.md`。
 Web 位于 `web/`，使用 React 19、Vite、Tailwind CSS 4、React Router、Zustand 和
 Radix UI。路由以 `web/src/App.tsx` 为准：
 
-| 路径                      | 用途                                  |
-| ------------------------- | ------------------------------------- |
-| `/setup`                  | 首个管理员初始化                      |
-| `/setup/providers`        | Provider 引导                         |
-| `/setup/channels`         | 用户渠道引导                          |
-| `/login`、`/register`     | 登录和注册                            |
-| `/chat/:groupFolder?`     | 工作台与会话                          |
-| `/agent-profiles`         | Agent 管理                            |
-| `/capabilities/:section?` | Skills、MCP、Plugins                  |
-| `/tasks`                  | 定时任务                              |
-| `/usage`、`/billing`      | 用量与计费                            |
-| `/memory`                 | 记忆管理                              |
-| `/settings`               | 账户和系统设置                        |
-| `/monitor`                | 运行状态，需要 `manage_system_config` |
-| `/users`                  | 用户、邀请和审计管理                  |
+| 路径                      | 用途                                     |
+| ------------------------- | ---------------------------------------- |
+| `/setup`                  | 首个管理员初始化                         |
+| `/setup/providers`        | Provider 引导                            |
+| `/setup/channels`         | 用户渠道引导                             |
+| `/login`、`/register`     | 登录和注册                               |
+| `/chat/:groupFolder?`     | 工作台与会话                             |
+| `/org/:section?`          | 组织成员、岗位与能力，按当前组织权限显示 |
+| `/agent-profiles`         | Agent 管理                               |
+| `/capabilities/:section?` | Skills、MCP、Plugins                     |
+| `/tasks`                  | 定时任务                                 |
+| `/usage`、`/billing`      | 用量与计费                               |
+| `/memory`                 | 记忆管理                                 |
+| `/settings`               | 账户和系统设置                           |
+| `/monitor`                | 运行状态，需要 `manage_system_config`    |
+| `/users`                  | 用户、邀请和审计管理                     |
 
 `/groups`、`/skills`、`/mcp-servers` 和 `/plugins` 是兼容重定向，不应新增独立页面。
 
@@ -150,7 +152,9 @@ Host 模式没有 `maxConcurrentHostProcesses`。旧客户端提交该字段时�
 
 规则：
 
-- Agent 工具权限保持开放；不要虚构只读或受限工具模式。
+- Agent 工具权限默认开放；Agent Profile 不提供只读或受限工具模式。唯一允许的工具屏蔽是
+  组织能力授权层：按组织登记的能力和成员岗位授权屏蔽业务工具，规则见
+  `docs/tenant-org-and-agent-identity-design.md`。不得在其他层另行限制工具。
 - 宿主机 Skills 由 `runtime_policy.skills.host` 独立选择，不能通过
   `host_claude` 开关隐式获得。
 - 工作区 `CLAUDE.md`、项目 `.claude/skills` 和项目 MCP 属于项目上下文层。
@@ -264,6 +268,7 @@ Workspace Memory v2 不在 SQLite：它使用独立 PostgreSQL 库（`MEMORY_DAT
   `im_context_bindings`
 - 消息与调度：`chats`、`messages`、`scheduled_tasks`、`task_runs`、
   `task_run_logs`
+- 客户服务兜底：`refund_requests`、`human_handoffs`
 - 用量与计费：`usage_records`、`usage_events`、`usage_daily_summary` 及
   `billing_*`、订阅、余额和兑换码相关表
 
@@ -391,3 +396,10 @@ git diff --check
 - **信任感**：关键页（定价/登录/申请）放置 `.ecom-trust-row`（支付安全、隐私、售后、审计等）。
 - **品牌感**：hero 区可用 `.ecom-hero-glow` 品牌光晕；正文 line-length ≤ 80 字符；避免"一眼 AI"的默认撞色（如奶油底+陶土橙）与单一词高亮。
 - 设计决策参考 `.agents/skills/frontend-design/SKILL.md`（官方 Anthropic frontend-design，Apache-2.0）。
+
+## 11. 本地个人目录
+
+`面试准备/` 与 `happyclaw-resume-skill/` 已在 `.gitignore` 中排除，属于本地个人材料，
+不属于产品代码、文档或测试资产，**不要提交、不要在工程文档中引用其内容**。
+
+该目录内的结论不得反向写回本文件的工程章节。

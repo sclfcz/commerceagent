@@ -8,9 +8,9 @@
  *   resuming it is known to be unsafe;
  * - the runner is a restartable process; configuration changes restart it.
  *
- * The AgentProfile identity hash/version only describe which configuration a
- * session last ran with. A mismatch means "the runner must pick up the new
- * configuration", never "drop the SDK session".
+ * The AgentProfile identity hash fingerprints the effective runtime
+ * configuration, including the model config ID. The version is metadata
+ * for configuration history, rollback, refresh notices and observability.
  *
  * Switching upstream providers is the one case where resuming can fail
  * (thinking-block signatures, gateway protocol differences). A pair of
@@ -40,8 +40,8 @@ export type AgentProfileSessionPlan =
 
 /**
  * Decide how a session reacts to the AgentProfile it is about to run with.
- * The SDK session is always kept; `refresh` only asks the caller to tell the
- * model that its configuration changed.
+ * A profile switch or effective identity hash change requests a refresh
+ * notice and keeps the SDK session.
  */
 export function planAgentProfileSessionContinuity(
   current: SessionAgentIdentity | undefined,
@@ -55,10 +55,7 @@ export function planAgentProfileSessionContinuity(
   const profileSwitched =
     !!current.agent_profile_id && current.agent_profile_id !== profile.id;
   const changed =
-    profileSwitched ||
-    current.identity_hash !== profile.identity_hash ||
-    (current.agent_profile_version != null &&
-      current.agent_profile_version !== profile.version);
+    profileSwitched || current.identity_hash !== profile.identity_hash;
   return changed ? { kind: 'refresh', profileSwitched } : { kind: 'unchanged' };
 }
 

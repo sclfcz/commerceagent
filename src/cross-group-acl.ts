@@ -2,7 +2,8 @@ import type { RegisteredGroup } from './types.js';
 
 /**
  * Check if a source group is authorized to send IPC messages to a target group.
- * - Admin home can send to any group.
+ * - There is no platform-admin bypass: IPC content is model output.
+ * - A target is reachable only inside the source organization.
  * - Non-home groups can only send to groups sharing the same folder.
  * - Member home groups can send to groups created by the same user.
  * - IM channels bound (target_main_jid) to the source workspace are reachable
@@ -11,15 +12,16 @@ import type { RegisteredGroup } from './types.js';
  *   non-home sub-workspaces got rejected.
  */
 export function canSendCrossGroupMessage(
-  isAdminHome: boolean,
+  _isAdminHome: boolean,
   isHome: boolean,
   sourceFolder: string,
   sourceGroupEntry: RegisteredGroup | undefined,
   targetGroup: RegisteredGroup | undefined,
   lookupGroup: (jid: string) => RegisteredGroup | undefined,
+  sharesOrg: boolean,
 ): boolean {
-  if (isAdminHome) return true;
-  if (targetGroup && targetGroup.folder === sourceFolder) return true;
+  if (!targetGroup || !sharesOrg) return false;
+  if (targetGroup.folder === sourceFolder) return true;
   if (
     isHome &&
     targetGroup &&

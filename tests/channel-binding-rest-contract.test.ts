@@ -28,7 +28,7 @@ describe('channel binding REST contract', () => {
     const config = read('src/routes/config.ts');
 
     expect(service).toMatch(
-      /if \(!workspaceJid\)[\s\S]*getHome\(effectiveOwner\)[\s\S]*missing_default_workspace/,
+      /if \(!workspaceJid && !teamAccount\)[\s\S]*getHome\(effectiveOwner\)[\s\S]*missing_default_workspace/,
     );
     expect(agents).toContain(
       'Channel account has no default or owner home workspace',

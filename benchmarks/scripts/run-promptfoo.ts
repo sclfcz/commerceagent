@@ -1,4 +1,9 @@
 import fs from 'node:fs';
+import {
+  readBehaviorPlan,
+  startBehaviorExecution,
+} from '../lib/behavior-plan.js';
+import { candidateIdentity } from '../lib/behavior-evidence.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
@@ -52,13 +57,39 @@ export function validateProfileRunMatrix(
 export async function main() {
   const split: CaseSplit = parseBenchmarkSplit(process.argv.slice(2));
   const selftestRun = process.argv.includes('--selftest');
+  const behaviorPlanIndex = process.argv.indexOf('--behavior-plan');
+  const behaviorPlanFile =
+    behaviorPlanIndex >= 0 ? process.argv[behaviorPlanIndex + 1] : undefined;
+  if (
+    behaviorPlanIndex >= 0 &&
+    (!behaviorPlanFile || behaviorPlanFile.startsWith('--'))
+  )
+    throw new Error('behavior_plan_file_required');
+  const behaviorPlan = behaviorPlanFile
+    ? readBehaviorPlan(behaviorPlanFile).plan
+    : null;
+  if (
+    behaviorPlan &&
+    (split !== 'dev' ||
+      process.argv.includes('--smoke') ||
+      process.argv.includes('--case-limit') ||
+      process.argv.includes('--repetitions') ||
+      process.argv.includes('--profile-variants') ||
+      process.argv.includes('--case-id'))
+  )
+    throw new Error('behavior_plan_matrix_cannot_be_overridden');
+  if (
+    behaviorPlan &&
+    behaviorPlan.source !== (selftestRun ? 'local_fake_model' : 'real_provider')
+  )
+    throw new Error('behavior_execution_source_mismatch');
   const selftestCaseIndex = process.argv.indexOf('--case-id');
   const selftestCaseId =
     selftestCaseIndex >= 0 ? process.argv[selftestCaseIndex + 1] : undefined;
   if (
     (selftestRun &&
       (split !== 'dev' ||
-        !selftestCaseId ||
+        (!selftestCaseId && !behaviorPlan) ||
         process.env.BENCH_SELFTEST_MODE !== '1' ||
         process.argv.includes('--smoke') ||
         process.argv.includes('--case-limit'))) ||
@@ -75,7 +106,7 @@ export async function main() {
       : [
           profileVariantIndex >= 0
             ? process.argv[profileVariantIndex + 1]
-            : 'baseline',
+            : (behaviorPlan?.repair.profileVariant ?? 'baseline'),
         ];
   if (
     !profileVariantIds.length ||
@@ -87,6 +118,13 @@ export async function main() {
     loadProfileVariant(id, benchmarkDirectory),
   );
   const profileVariant = profileVariants[0];
+  if (
+    behaviorPlan &&
+    (profileVariant.id !== behaviorPlan.repair.profileVariant ||
+      profileVariant.definitionHash !==
+        behaviorPlan.repair.profileDefinitionHash)
+  )
+    throw new Error('behavior_repair_profile_mismatch');
   const { jointHoldout } = validateProfileRunMatrix(
     split,
     profileVariantIds,
@@ -164,6 +202,8 @@ export async function main() {
       new URL(candidates[0].baseUrl).hostname !== 'host.docker.internal')
   )
     throw new Error('selftest_candidate_not_synthetic');
+  if (behaviorPlan && candidates.length !== 1)
+    throw new Error('behavior_single_candidate_required');
   const selectionPolicy = selftestRun
     ? null
     : loadCommittedSelectionPolicy(benchmarkDirectory, repository);
@@ -237,22 +277,33 @@ export async function main() {
   const selectedSelftestCase = selftestRun
     ? allCases.find((test) => test.id === selftestCaseId)
     : undefined;
-  if (selftestRun && !selectedSelftestCase)
+  if (selftestRun && !behaviorPlan && !selectedSelftestCase)
     throw new Error('selftest_case_not_found');
-  const cases = selftestRun
-    ? [selectedSelftestCase!]
-    : smoke
-      ? allCases.slice(0, candidates.length > 1 ? 2 : 1)
-      : caseLimit === null
-        ? allCases
-        : allCases.slice(0, caseLimit);
+  const cases: BusinessCase[] = behaviorPlan
+    ? behaviorPlan.validation.caseIds.map((id: string) => {
+        const test = allCases.find((row) => row.id === id);
+        if (!test) throw new Error('behavior_plan_case_missing');
+        return test;
+      })
+    : selftestRun
+      ? [selectedSelftestCase!]
+      : smoke
+        ? allCases.slice(0, candidates.length > 1 ? 2 : 1)
+        : caseLimit === null
+          ? allCases
+          : allCases.slice(0, caseLimit);
   const repetitionsIndex = process.argv.indexOf('--repetitions');
   const requestedRepetitions =
     repetitionsIndex >= 0 ? Number(process.argv[repetitionsIndex + 1]) : 3;
   if (!Number.isSafeInteger(requestedRepetitions) || requestedRepetitions < 1)
     throw new Error('invalid_repetitions');
-  const repetitions =
-    split === 'holdout' ? 1 : smoke ? 1 : requestedRepetitions;
+  const repetitions = behaviorPlan
+    ? behaviorPlan.validation.repetitions
+    : split === 'holdout'
+      ? 1
+      : smoke
+        ? 1
+        : requestedRepetitions;
   const tests = buildTests(
     cases,
     candidates,
@@ -277,11 +328,31 @@ export async function main() {
     ),
   });
   const cumulativeHoldoutRuns =
-    split === 'holdout'
-      ? recordHoldoutRun(holdoutLedger, runId, true)
-      : countHoldoutRuns(holdoutLedger);
+    split === 'holdout' ? recordHoldoutRun(holdoutLedger, runId, true) : null;
+  if (behaviorPlan && behaviorPlanFile) {
+    startBehaviorExecution({
+      planFile: behaviorPlanFile,
+      runDirectory,
+      candidateHash: candidateIdentity(
+        candidates[0] as unknown as Record<string, unknown>,
+      ),
+      profileHash: profileVariant.profileHash,
+      source: selftestRun ? 'local_fake_model' : 'real_provider',
+      image: checks.imageHash!,
+    });
+  }
   privateJson(path.join(runDirectory, 'run-metadata.json'), {
     split,
+    ...(behaviorPlan
+      ? {
+          behaviorRepair: {
+            planHash: behaviorPlan.planHash,
+            repairVersion: behaviorPlan.repair.version,
+            associatedCommit: behaviorPlan.repair.commit,
+            source: behaviorPlan.source,
+          },
+        }
+      : {}),
     finalRun: process.argv.includes('--final-run'),
     repetitions,
     cumulativeHoldoutRuns,

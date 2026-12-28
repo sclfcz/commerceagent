@@ -19,6 +19,12 @@ import type {
   InteractionMode,
 } from '../types.js';
 import { checkGroupLimit } from '../billing.js';
+import {
+  can,
+  getOrgIdForRequest,
+  getResourceOrgId,
+  isPersonalOrgId,
+} from '../org-acl.js';
 import { DATA_DIR, GROUPS_DIR, isDockerAvailable } from '../config.js';
 import {
   isHostExecutionGroup,
@@ -67,7 +73,9 @@ import {
   unpinGroup,
   assignWorkspaceAgentProfile,
   deleteWorkspaceAgentProfile,
+  getAgentProfile,
   getAgentProfileForUser,
+  getOrgStore,
   peekAgentProfileForWorkspace,
   getOrCreateDefaultAgentProfile,
   getWorkspaceAgentProfileId,
@@ -264,6 +272,28 @@ function collectWorkspaceDeleteBindings(
   };
 }
 
+/**
+ * Unbinding, rerouting, or deleting an IM conversation is a channel-source
+ * mutation, not a workspace one. It needs `channel.manage` on the source
+ * conversation so a workspace.delete holder can never reach another tenant's
+ * bot binding (or a channel account they only see through a shared workspace).
+ */
+function canManageChannelSource(user: AuthUser, imJid: string): boolean {
+  return can(user, { type: 'group', id: imJid }, 'channel.manage');
+}
+
+/** First mounted channel the caller cannot manage, skipping dangling rows. */
+function firstUnmanageableChannelSource(
+  user: AuthUser,
+  channelJids: Iterable<string>,
+): string | null {
+  for (const channelJid of channelJids) {
+    if (!getRegisteredGroup(channelJid)) continue;
+    if (!canManageChannelSource(user, channelJid)) return channelJid;
+  }
+  return null;
+}
+
 function workspaceDeleteImpactPayload(
   summary: WorkspaceDeleteBindingSummary,
 ): Record<string, unknown> {
@@ -314,7 +344,10 @@ interface GroupPayloadItem {
   agent_profile_avatar_url?: string | null;
 }
 
-function buildGroupsPayload(user: AuthUser): Record<string, GroupPayloadItem> {
+function buildGroupsPayload(
+  user: AuthUser,
+  options: { orgId?: string | null } = {},
+): Record<string, GroupPayloadItem> {
   const groups = getAllRegisteredGroups();
   const chats = new Map(getAllChats().map((chat) => [chat.jid, chat]));
   const isAdmin = hasHostExecutionPermission(user);
@@ -348,6 +381,14 @@ function buildGroupsPayload(user: AuthUser): Record<string, GroupPayloadItem> {
     // Workspaces are private to their creator. IM rows without created_by use
     // the legacy sibling-home fallback inside canAccessGroup.
     if (!canAccessGroup({ id: user.id, role: user.role }, { ...group, jid }))
+      continue;
+
+    // The organization switcher scopes the workspace list to the selected
+    // organization; without `?orgId` every accessible workspace stays visible.
+    if (
+      options.orgId &&
+      getResourceOrgId({ type: 'group', id: jid }) !== options.orgId
+    )
       continue;
 
     visibleEntries.push([jid, group]);
@@ -535,7 +576,14 @@ function toPublicContainerEnvForUser(
 // GET /api/groups - 获取群组列表
 groupRoutes.get('/', authMiddleware, (c) => {
   const user = c.get('user') as AuthUser;
-  const groups = buildGroupsPayload(user);
+  const requestedOrgId = c.req.query('orgId') || undefined;
+  const orgId = requestedOrgId
+    ? getOrgIdForRequest(user, requestedOrgId, 'workspace.use')
+    : null;
+  // A stale selection after losing membership must not silently show another
+  // organization's workspaces; the client resets to its personal organization.
+  if (requestedOrgId && !orgId) return c.json({ error: 'Not found' }, 404);
+  const groups = buildGroupsPayload(user, { orgId });
   return c.json({
     groups,
     admin_host_only_mode:
@@ -604,11 +652,51 @@ groupRoutes.post('/', authMiddleware, async (c) => {
   const initSourcePath = validation.data.init_source_path;
   const initGitUrl = validation.data.init_git_url;
   const requestedAdditionalMounts = validation.data.additional_mounts ?? [];
+  const requestedOrgId =
+    validation.data.org_id ?? getOrgStore().getPersonalOrgId(authUser.id);
+  const orgId =
+    requestedOrgId &&
+    can(authUser, { type: 'org', id: requestedOrgId }, 'workspace.create')
+      ? requestedOrgId
+      : null;
+  if (!orgId) {
+    return c.json({ error: 'Group not found' }, 404);
+  }
+  const personalWorkspace = isPersonalOrgId(orgId);
   const agentProfile = validation.data.agent_profile_id
-    ? getAgentProfileForUser(validation.data.agent_profile_id, authUser.id)
-    : getOrCreateDefaultAgentProfile(authUser.id);
+    ? (() => {
+        const profile = getAgentProfile(validation.data.agent_profile_id!);
+        return profile &&
+          profile.status === 'active' &&
+          can(authUser, { type: 'profile', id: profile.id }, 'agent.use') &&
+          getResourceOrgId({ type: 'profile', id: profile.id }) === orgId
+          ? profile
+          : undefined;
+      })()
+    : personalWorkspace
+      ? getOrCreateDefaultAgentProfile(authUser.id)
+      : undefined;
   if (!agentProfile) {
     return c.json({ error: '智能体配置不存在' }, 404);
+  }
+  if (agentProfile.run_as === 'member') {
+    return c.json(
+      { error: 'member 型智能体只能绑定到会话，不能绑定工作区' },
+      400,
+    );
+  }
+  if (
+    !personalWorkspace &&
+    (executionMode !== 'container' ||
+      customCwd ||
+      initSourcePath ||
+      initGitUrl ||
+      requestedAdditionalMounts.length > 0)
+  ) {
+    return c.json(
+      { error: '团队工作区仅支持托管容器模式，不能使用宿主机路径或挂载' },
+      409,
+    );
   }
 
   // Billing: check group limit
@@ -1018,7 +1106,7 @@ groupRoutes.post('/', authMiddleware, async (c) => {
                 lockedProfile.id,
                 interactionMode,
               );
-              setRegisteredGroup(jid, group);
+              setRegisteredGroup(jid, group, orgId);
               updateChatName(jid, name);
               deps.getRegisteredGroups()[jid] = group;
               return lockedProfile;
@@ -1450,11 +1538,22 @@ groupRoutes.patch('/:jid/agent-profile', authMiddleware, async (c) => {
     return c.json({ error: 'Invalid request body' }, 400);
   }
 
-  const profile = getAgentProfileForUser(
-    validation.data.agent_profile_id,
-    authUser.id,
-  );
+  const requestedProfile = getAgentProfile(validation.data.agent_profile_id);
+  const profile =
+    requestedProfile &&
+    requestedProfile.status === 'active' &&
+    can(authUser, { type: 'profile', id: requestedProfile.id }, 'agent.use') &&
+    getResourceOrgId({ type: 'profile', id: requestedProfile.id }) ===
+      getResourceOrgId({ type: 'group', id: jid })
+      ? requestedProfile
+      : undefined;
   if (!profile) return c.json({ error: '智能体配置不存在' }, 404);
+  if (profile.run_as === 'member') {
+    return c.json(
+      { error: 'member 型智能体只能绑定到会话，不能绑定工作区' },
+      400,
+    );
+  }
   if (existing.is_home) {
     const defaultProfile = getOrCreateDefaultAgentProfile(authUser.id);
     if (profile.id !== defaultProfile.id) {
@@ -1490,8 +1589,16 @@ groupRoutes.patch('/:jid/agent-profile', authMiddleware, async (c) => {
         async () => {
           // DELETE may have archived the target while this request waited for
           // the locks. Never publish a mapping to a no-longer-active Agent.
-          const lockedTarget = getAgentProfileForUser(profile.id, authUser.id);
-          if (!lockedTarget) return { kind: 'target_missing' as const };
+          const lockedTarget = getAgentProfile(profile.id);
+          if (
+            !lockedTarget ||
+            lockedTarget.status !== 'active' ||
+            !can(authUser, { type: 'profile', id: profile.id }, 'agent.use') ||
+            getResourceOrgId({ type: 'profile', id: profile.id }) !==
+              getResourceOrgId({ type: 'group', id: jid })
+          ) {
+            return { kind: 'target_missing' as const };
+          }
 
           // This route does not share a lock with workspace DELETE. Re-read the
           // workspace after acquiring the profile locks so a request that was
@@ -1621,15 +1728,27 @@ groupRoutes.post('/:jid/reset-owner', authMiddleware, async (c) => {
   if (!deps) return c.json({ error: 'Server not initialized' }, 500);
 
   const authUser = c.get('user') as AuthUser;
-  if (authUser.role !== 'admin') {
+  const jid = c.req.param('jid');
+  const existing = getRegisteredGroup(jid);
+  const sourceOrgId = existing
+    ? getResourceOrgId({ type: 'group', id: jid })
+    : null;
+  // Team conversations are governed by the channel account's organization:
+  // only a member holding channel.manage there may break the owner anchor.
+  // A platform role alone cannot reset another tenant's IM group, and an
+  // unresolved ownership row is reported as absent.
+  if (sourceOrgId && !isPersonalOrgId(sourceOrgId)) {
+    if (!canManageChannelSource(authUser, jid)) {
+      return c.json({ error: 'Group not found' }, 404);
+    }
+  } else if (authUser.role !== 'admin') {
+    // Single-user legacy break-glass keeps its platform-admin gate.
     return c.json(
       { error: 'Only an admin can reset the workspace owner' },
       403,
     );
   }
 
-  const jid = c.req.param('jid');
-  const existing = getRegisteredGroup(jid);
   if (!existing) return c.json({ error: 'Group not found' }, 404);
 
   // Same transition as /release_owner — clearing the owner anchor + allowlist
@@ -1693,6 +1812,11 @@ groupRoutes.delete('/:jid', authMiddleware, async (c) => {
     if (!getChannelType(jid)) {
       return c.json({ error: 'This group cannot be deleted' }, 403);
     }
+    // Deleting the IM conversation removes the routing record itself, so the
+    // channel-source permission is required on top of workspace.delete.
+    if (!canManageChannelSource(authUser, jid)) {
+      return c.json({ error: 'Group not found' }, 404);
+    }
     // Reuse the shared helper so the manual delete path also resets
     // imSendFailCounts / imHealthCheckFailCounts, matching the auto-cleanup
     // paths (bot removed / health check / send fail).
@@ -1715,6 +1839,17 @@ groupRoutes.delete('/:jid', authMiddleware, async (c) => {
 
   const confirmedChannelUnbind = c.req.query('unbind_channels') === 'true';
   const initialBindingSummary = collectWorkspaceDeleteBindings(jid, existing);
+  // Rerouting channels away from the workspace mutates their source routing,
+  // so the caller must also manage every affected channel in its own org.
+  if (
+    confirmedChannelUnbind &&
+    firstUnmanageableChannelSource(
+      authUser,
+      initialBindingSummary.mountedChannelJids,
+    )
+  ) {
+    return c.json({ error: 'Group not found' }, 404);
+  }
   if (initialBindingSummary.hasChannelBindings && !confirmedChannelUnbind) {
     return c.json(
       {
@@ -1776,6 +1911,17 @@ groupRoutes.delete('/:jid', authMiddleware, async (c) => {
       jid,
       freshExisting,
     );
+    // Re-check after the asynchronous stops: a binding created meanwhile must
+    // not be rerouted by a caller who cannot manage its channel source.
+    if (
+      confirmedChannelUnbind &&
+      firstUnmanageableChannelSource(
+        authUser,
+        freshBindingSummary.mountedChannelJids,
+      )
+    ) {
+      return c.json({ error: 'Group not found' }, 404);
+    }
     if (freshBindingSummary.hasChannelBindings && !confirmedChannelUnbind) {
       return c.json(
         {
@@ -1804,6 +1950,30 @@ groupRoutes.delete('/:jid', authMiddleware, async (c) => {
           excludedWorkspaceJids,
         );
         if (restored.status === 'resolved') {
+          // The rerouted target must still exist and stay inside the channel
+          // source's organization. A legacy cross-tenant or deleted pointer is
+          // unmounted instead of being silently reattached.
+          const sourceOrgId = getResourceOrgId({
+            type: 'group',
+            id: channelJid,
+          });
+          const targetOrgId = getResourceOrgId({
+            type: 'group',
+            id: restored.workspaceJid,
+          });
+          if (
+            !getRegisteredGroup(restored.workspaceJid) ||
+            restored.workspaceJid === jid ||
+            (sourceOrgId !== null &&
+              targetOrgId !== null &&
+              sourceOrgId !== targetOrgId)
+          ) {
+            channelUpdates.push({
+              jid: channelJid,
+              group: buildUnmountUpdate(channelGroup),
+            });
+            continue;
+          }
           channelUpdates.push({
             jid: channelJid,
             group: restored.updated,
@@ -2385,6 +2555,15 @@ groupRoutes.get('/:jid/messages', authMiddleware, async (c) => {
       const ownerMatch =
         group.created_by && siblingGroup.created_by === group.created_by;
       if (!ownerMatch) continue;
+      // Aggregation is a same-tenant read: a sibling whose org differs from
+      // the home's (for example a team-bound IM chat in the same folder) never
+      // leaks into the personal history.
+      if (
+        getResourceOrgId({ type: 'group', id: siblingJid }) !==
+        getResourceOrgId({ type: 'group', id: jid })
+      ) {
+        continue;
+      }
       const attributionDeps = {
         getRegisteredGroup,
         getAgent,
@@ -2451,17 +2630,19 @@ groupRoutes.delete('/:jid/messages/:messageId', authMiddleware, (c) => {
     return c.json({ error: 'Group not found' }, 404);
   }
 
-  // Ownership check: admin can delete any message, non-admin can only delete their own
+  // Ownership check: the sender may always delete their own message. Every
+  // other message (including AI replies) needs workspace.edit — organization
+  // membership decides it; a platform role alone grants nothing here.
   const msg = getMessage(jid, messageId);
   if (!msg) {
     return c.json({ error: 'Message not found' }, 404);
   }
-  if (authUser.role !== 'admin') {
-    // AI messages (is_from_me=1) cannot be deleted by non-admin
-    // User messages can only be deleted by the sender
-    if (msg.is_from_me === 1 || (msg.sender && msg.sender !== authUser.id)) {
-      return c.json({ error: 'Permission denied' }, 403);
-    }
+  const ownMessage = msg.is_from_me !== 1 && msg.sender === authUser.id;
+  if (
+    !ownMessage &&
+    !canModifyGroup({ id: authUser.id, role: authUser.role }, { ...group, jid })
+  ) {
+    return c.json({ error: 'Permission denied' }, 403);
   }
 
   const deleted = deleteMessage(jid, messageId);
@@ -2643,7 +2824,7 @@ groupRoutes.put('/:jid/mcp', authMiddleware, async (c) => {
   if (!group) return c.json({ error: 'Group not found' }, 404);
 
   const authUser = c.get('user') as AuthUser;
-  if (!canAccessGroup({ id: authUser.id, role: authUser.role }, group)) {
+  if (!canModifyGroup({ id: authUser.id, role: authUser.role }, group)) {
     return c.json({ error: 'Group not found' }, 404);
   }
 

@@ -39,6 +39,12 @@ export interface AgentProfileWorkspace {
 export interface WorkspaceRuntimeQuiesceTarget {
   folder: string;
   primaryJid?: string;
+  /**
+   * Exact runtime JIDs to stop instead of every JID sharing the folder.
+   * Used for session-scoped mutations (a single `{chatJid}#agent:{id}`) so an
+   * unaffected session in the same workspace keeps its warm runner.
+   */
+  runtimeJids?: string[];
 }
 
 /**
@@ -91,6 +97,7 @@ export function resolveEffectiveAgentProfile(
     profile,
     effectiveRuntimePolicy,
     profile.name,
+    profile.model_config_id,
   );
   return {
     ...profile,
@@ -211,6 +218,20 @@ export function getWorkspaceRuntimeJids(
   return Array.from(new Set([...siblingJids, ...descendantJids]));
 }
 
+function explicitRuntimeJids(deps: WebDeps, runtimeJids: string[]): string[] {
+  const result = new Set<string>();
+  for (const jid of runtimeJids) {
+    result.add(jid);
+    // Scheduled-task runs are spawned under their workspace JID. Agent virtual
+    // JIDs are listed by the caller explicitly, so they are not re-expanded
+    // here — that would stop unrelated sessions in the same folder.
+    for (const descendant of deps.queue.listDescendantJids(jid)) {
+      if (!descendant.includes('#agent:')) result.add(descendant);
+    }
+  }
+  return Array.from(result);
+}
+
 function collectWorkspaceRuntimeJids(
   deps: WebDeps,
   targets: WorkspaceRuntimeQuiesceTarget[],
@@ -218,7 +239,9 @@ function collectWorkspaceRuntimeJids(
   return Array.from(
     new Set(
       targets.flatMap((target) =>
-        getWorkspaceRuntimeJids(deps, target.folder, target.primaryJid),
+        target.runtimeJids
+          ? explicitRuntimeJids(deps, target.runtimeJids)
+          : getWorkspaceRuntimeJids(deps, target.folder, target.primaryJid),
       ),
     ),
   );

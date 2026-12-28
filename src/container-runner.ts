@@ -66,6 +66,7 @@ import {
   getSessionResumeStripThinking,
   getUserById,
   getSessionProviderId,
+  readResourceOrgId,
   setSessionProviderId,
 } from './db.js';
 import { isApiError } from './agent-output-parser.js';
@@ -414,6 +415,15 @@ export interface ContainerInput {
     /** Null means inherit the system default model configuration. */
     modelConfigId?: string | null;
     runtimePolicy?: AgentProfileRuntimePolicy;
+    /** Present only when the run identity is an organization member. */
+    runAs?: 'service' | 'member';
+    /** Organization-blocked SDK tool names; omitted when nothing is blocked. */
+    disallowedTools?: string[];
+    /**
+     * Managed MCP servers the organization allows; absent when MCP is not
+     * managed. The host intersects managed layers with this list.
+     */
+    orgManagedMcpServers?: { system: string[]; user: string[] };
   };
   /**
    * True only for an interactive turn in the built-in CommerceAgent Home
@@ -809,13 +819,30 @@ function resolveRuntimeMcpServers(
   group: RegisteredGroup,
   agentProfile?: RunnerAgentProfile,
 ): Record<string, Record<string, unknown>> {
-  const managedLayers = group.created_by
+  const loadedLayers = group.created_by
     ? loadManagedMcpLayers(group.created_by, {
         allowAdminOnlySystemMcp: ownerCanUseAdminOnlySystemMcp(
           group.created_by,
         ),
       })
     : { system: {}, user: {}, restrictedSystemIds: [] };
+  // Organization ceiling: only servers the run identity may mount survive.
+  const orgAllowed = agentProfile?.orgManagedMcpServers;
+  const managedLayers = orgAllowed
+    ? {
+        ...loadedLayers,
+        system: Object.fromEntries(
+          Object.entries(loadedLayers.system).filter(([id]) =>
+            orgAllowed.system.includes(id),
+          ),
+        ),
+        user: Object.fromEntries(
+          Object.entries(loadedLayers.user).filter(([id]) =>
+            orgAllowed.user.includes(id),
+          ),
+        ),
+      }
+    : loadedLayers;
   const managed = resolveAgentProfileMcpPolicy(
     managedLayers,
     agentProfile,
@@ -2708,15 +2735,24 @@ export function writeTasksSnapshot(
     status: string;
     next_run: string | null;
   }>,
+  orgId?: string | null,
 ): void {
   // Write filtered tasks to the group's IPC directory
   const groupIpcDir = path.join(DATA_DIR, 'ipc', groupFolder);
   fs.mkdirSync(groupIpcDir, { recursive: true });
 
-  // Admin home sees all tasks, others only see their own
-  const filteredTasks = isAdminHome
-    ? tasks
-    : tasks.filter((t) => t.groupFolder === groupFolder);
+  // Admin home sees every task in its own organization; other workspaces only
+  // see tasks bound to their own folder. A tenant never sees another org's
+  // task prompts, even through a platform-admin Home.
+  const filteredTasks = orgId
+    ? tasks.filter(
+        (t) =>
+          readResourceOrgId('task', t.id) === orgId &&
+          (isAdminHome || t.groupFolder === groupFolder),
+      )
+    : isAdminHome
+      ? tasks
+      : tasks.filter((t) => t.groupFolder === groupFolder);
 
   const tasksFile = path.join(groupIpcDir, 'current_tasks.json');
   // 删除后重建：容器创建的文件归属 node(1000) 用户，宿主机进程无法覆写
@@ -2745,12 +2781,17 @@ export function writeGroupsSnapshot(
   isAdminHome: boolean,
   groups: AvailableGroup[],
   registeredJids: Set<string>,
+  orgId?: string | null,
 ): void {
   const groupIpcDir = path.join(DATA_DIR, 'ipc', groupFolder);
   fs.mkdirSync(groupIpcDir, { recursive: true });
 
-  // Admin home sees all groups; others see nothing (they can't activate groups)
-  const visibleGroups = isAdminHome ? groups : [];
+  // Admin home sees the groups of its own organization; others see nothing.
+  const visibleGroups = isAdminHome
+    ? orgId
+      ? groups.filter((g) => readResourceOrgId('group', g.jid) === orgId)
+      : groups
+    : [];
 
   const groupsFile = path.join(groupIpcDir, 'available_groups.json');
   try {

@@ -28,6 +28,7 @@ import {
   getCachedSessionWithUser,
   invalidateSessionCache,
 } from './web-context.js';
+import { can } from './org-acl.js';
 
 // Schemas
 import {
@@ -51,6 +52,7 @@ import groupRoutes from './routes/groups.js';
 import memoryRoutes from './routes/memory.js';
 import configRoutes, { injectConfigDeps } from './routes/config.js';
 import tasksRoutes from './routes/tasks.js';
+import supportRoutes from './routes/support.js';
 import adminRoutes from './routes/admin.js';
 import fileRoutes from './routes/files.js';
 import monitorRoutes, { injectMonitorDeps } from './routes/monitor.js';
@@ -64,6 +66,7 @@ import agentProfileRoutes from './routes/agent-profiles.js';
 import workspaceRoutes from './routes/workspaces.js';
 import { usage as usageRoutes } from './routes/usage.js';
 import billingRoutes from './routes/billing.js';
+import { orgRoutes } from './routes/orgs.js';
 import bugReportRoutes from './routes/bug-report.js';
 import channelAccountRoutes, {
   injectChannelAccountDeps,
@@ -88,6 +91,8 @@ import {
   updateChatName,
   listQueuedFollowUps,
   setMessageFollowUp,
+  getWorkspaceAgentProfileId,
+  getAgentProfileForWorkspace,
 } from './db.js';
 import { getGroupAllowedUserIds } from './group-broadcast-acl.js';
 import {
@@ -271,6 +276,7 @@ app.route('/api/groups', fileRoutes); // File routes also under /api/groups
 app.route('/api/memory', memoryRoutes);
 app.route('/api/config', configRoutes);
 app.route('/api/tasks', tasksRoutes);
+app.route('/api/support', supportRoutes);
 app.route('/api/skills', skillsRoutes);
 app.route('/api/admin', adminRoutes);
 app.route('/api/browse', browseRoutes);
@@ -283,6 +289,7 @@ app.route('/api/groups', workspaceConfigRoutes); // Workspace config under /api/
 app.route('/api', monitorRoutes);
 app.route('/api/usage', usageRoutes);
 app.route('/api/billing', billingRoutes);
+app.route('/api/orgs', orgRoutes);
 app.route('/api/bug-report', bugReportRoutes);
 app.route('/api/channel-accounts', channelAccountRoutes);
 
@@ -937,6 +944,23 @@ async function handleAgentConversationMessage(
     parentGroup && deps.resolveEffectiveGroup
       ? deps.resolveEffectiveGroup(parentGroup).effectiveGroup
       : parentGroup;
+  // A member-type AgentProfile belongs to the conversation creator alone. Any
+  // other sender is rejected with the same hidden 404 as a missing agent, so
+  // one member can never borrow another member's role grants.
+  if (runtimeParentGroup) {
+    const sessionProfile = getAgentProfileForWorkspace(
+      runtimeParentGroup.folder,
+      runtimeParentGroup.created_by,
+      agentId,
+    );
+    if (sessionProfile?.run_as === 'member' && userId !== agent.created_by) {
+      logger.warn(
+        { chatJid, agentId, userId, creator: agent.created_by },
+        'Agent conversation message rejected: member session belongs to another user',
+      );
+      return { ok: false, status: 404, error: 'Agent not found' };
+    }
+  }
   const requiredFeishuCliAccountId =
     runtimeParentGroup &&
     (runtimeParentGroup.executionMode || 'container') === 'container'
@@ -1733,6 +1757,31 @@ function setupWebSocket(server: any): WebSocketServer {
           if (swMatch && deps?.handleSpawnCommand) {
             const spawnMessage = swMatch[2].trim();
             if (spawnMessage) {
+              const actor = { id: session.user_id, role: session.role };
+              if (
+                targetGroup &&
+                !canModifyGroup(actor, { ...targetGroup, jid: chatJid })
+              ) {
+                sendWsError(
+                  'Only members with workspace.edit can spawn tasks',
+                  chatJid,
+                );
+                return;
+              }
+              const spawnProfileId = targetGroup
+                ? getWorkspaceAgentProfileId(targetGroup.folder)
+                : undefined;
+              if (
+                spawnProfileId &&
+                !can(
+                  actor,
+                  { type: 'profile', id: spawnProfileId },
+                  'agent.use',
+                )
+              ) {
+                sendWsError('无权使用该工作区的 Agent', chatJid);
+                return;
+              }
               try {
                 // For agent tab, include agentId in chatJid so spawn resolves the right workspace
                 const effectiveChatJid = agentId
@@ -1842,7 +1891,7 @@ function setupWebSocket(server: any): WebSocketServer {
 
           // Route to agent conversation handler if agentId is present
           if (agentId && deps) {
-            await handleAgentConversationMessage(
+            const result = await handleAgentConversationMessage(
               chatJid,
               agentId,
               content.trim(),
@@ -1851,6 +1900,17 @@ function setupWebSocket(server: any): WebSocketServer {
               attachments,
               followUpBehavior,
             );
+            if (!result.ok) {
+              logger.warn(
+                {
+                  chatJid,
+                  agentId,
+                  status: result.status,
+                  error: result.error,
+                },
+                'WebSocket agent conversation message rejected',
+              );
+            }
             return;
           }
 
@@ -1908,6 +1968,10 @@ function setupWebSocket(server: any): WebSocketServer {
             const groupWithJid = { ...group, jid: chatJid };
             if (
               !canAccessGroup(
+                { id: session.user_id, role: session.role },
+                groupWithJid,
+              ) ||
+              !canModifyGroup(
                 { id: session.user_id, role: session.role },
                 groupWithJid,
               )

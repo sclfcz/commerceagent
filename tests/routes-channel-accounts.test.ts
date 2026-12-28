@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'channel-accounts-route-'));
@@ -67,6 +68,37 @@ async function createTelegram(name: string) {
 }
 
 describe('channel account routes', () => {
+  test('writes the creating user’s personal org without exposing it', async () => {
+    const id = 'channel-org-owner';
+    const now = new Date().toISOString();
+    db.createUser({
+      id,
+      username: id,
+      password_hash: 'hash',
+      display_name: id,
+      role: 'member',
+      status: 'active',
+      created_at: now,
+      updated_at: now,
+    });
+    process.env.CHANNEL_TEST_USER = id;
+    const created = await createTelegram('Personal organization bot');
+    expect(created.response.status).toBe(201);
+    expect(created.body.account).not.toHaveProperty('org_id');
+    const probe = new Database(path.join(tmp, 'db', 'messages.db'), {
+      readonly: true,
+    });
+    try {
+      expect(
+        probe
+          .prepare('SELECT org_id FROM channel_accounts WHERE id = ?')
+          .get(created.body.account.id),
+      ).toEqual({ org_id: `personal:${id}` });
+    } finally {
+      probe.close();
+    }
+  });
+
   test('CRUD never returns credentials or secret_ref and enforces owner ACL', async () => {
     process.env.CHANNEL_TEST_USER = 'owner-a';
     const created = await createTelegram(`Bot ${Date.now()}`);

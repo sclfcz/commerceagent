@@ -102,6 +102,53 @@ describe('AgentProfile runtime invalidation', () => {
     );
   });
 
+  test.each([
+    { kind: 'custom', isDefault: false },
+    { kind: 'default', isDefault: true },
+  ])(
+    '$kind Agent runtime identity includes the model binding',
+    ({ kind, isDefault }) => {
+      const userId = `agent-profile-runtime-model-${kind}`;
+      const now = new Date().toISOString();
+      db.createUser({
+        id: userId,
+        username: userId,
+        password_hash: 'hash',
+        display_name: userId,
+        role: 'member',
+        status: 'active',
+        created_at: now,
+        updated_at: now,
+        must_change_password: false,
+      });
+      const profile = isDefault
+        ? db.getOrCreateDefaultAgentProfile(userId)
+        : db.createAgentProfile({ ownerUserId: userId, name: 'Model Agent' });
+      const inherited = runtime.resolveEffectiveAgentProfile(profile)!;
+      const pinned = runtime.resolveEffectiveAgentProfile({
+        ...profile,
+        model_config_id: 'model-a',
+      })!;
+      const switched = runtime.resolveEffectiveAgentProfile({
+        ...profile,
+        model_config_id: 'model-b',
+      })!;
+      const pinnedHash = db.computeAgentProfileIdentityHash(
+        profile,
+        pinned.runtime_policy,
+        profile.name,
+        'model-a',
+      );
+      expect(pinned.identity_hash).toBe(
+        isDefault
+          ? runtime.bindCommerceAgentPlatformIdentityHash(pinnedHash)
+          : pinnedHash,
+      );
+      expect(pinned.identity_hash).not.toBe(inherited.identity_hash);
+      expect(switched.identity_hash).not.toBe(pinned.identity_hash);
+    },
+  );
+
   test('role downgrade forces persisted host context back to managed', () => {
     const userId = 'agent-profile-runtime-role-downgrade';
     const now = new Date().toISOString();

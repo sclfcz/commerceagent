@@ -28,6 +28,8 @@ import { RenameDialog } from '../chat/RenameDialog';
 import { SkeletonCardList } from '@/components/common/Skeletons';
 import { cn } from '@/lib/utils';
 import { filterNavItems } from './nav-items';
+import { OrgSwitcher } from './OrgSwitcher';
+import { useOrgStore } from '../../stores/org';
 import { compareByLastActivity } from '../../utils/group-utils';
 import {
   getAgentNavigationTargets,
@@ -55,14 +57,15 @@ export function UnifiedSidebar({
   const user = useAuthStore((s) => s.user);
   const appearance = useAuthStore((s) => s.appearance);
   const billingEnabled = useBillingStore((s) => s.billingEnabled);
+  const orgPermissions = useOrgStore((s) => s.current?.permissions);
   const [showBugReport, setShowBugReport] = useState(false);
   const userInitial = (user?.display_name ||
     user?.username ||
     '?')[0].toUpperCase();
 
   const navItems = useMemo(
-    () => filterNavItems(billingEnabled),
-    [billingEnabled],
+    () => filterNavItems(billingEnabled, orgPermissions),
+    [billingEnabled, orgPermissions],
   );
 
   const [createOpen, setCreateOpen] = useState(false);
@@ -238,6 +241,8 @@ export function UnifiedSidebar({
               className="w-full h-full object-cover"
             />
           </div>
+
+          <OrgSwitcher />
 
           {navItems.map(({ path, icon: Icon, label }) => {
             const isChatItem = path === '/chat';

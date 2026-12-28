@@ -21,6 +21,14 @@ import { detectImageMimeType } from './image-detector.js';
 import { interruptibleSleep } from './message-notifier.js';
 import { createIpcSendDeduplicator } from './ipc-send-dedup.js';
 import {
+  FEISHU_DEDUP_SINCE_STATE_KEY,
+  replayUncertainFeishuTextOutbox,
+} from './channel-outbox-replay.js';
+import {
+  isIpcResultFileName,
+  sortIpcRequestFileNames,
+} from './ipc-file-names.js';
+import {
   acknowledgeIpcReplyTurn,
   decideAssistantPrimaryProjection,
   isGenuineReplyResult,
@@ -170,6 +178,9 @@ import {
   cleanupOldDailyUsage,
   cleanupOldBillingAuditLog,
   getImContextBinding,
+  getOrgMemberImIdentity,
+  readResourceOrgId,
+  getWorkspaceAgentProfileId,
   getImContextBindingByRootMessageId,
   upsertImContextBinding,
   touchImContextBindingActivity,
@@ -233,6 +244,11 @@ import {
   isCommerceAgentOwnerProfileRuntimeStructurallyEligible,
 } from './commerceagent-bootstrap.js';
 import {
+  handleCreateRefundRequestIpc,
+  handleEscalateToHumanIpc,
+  type CustomerSupportActor,
+} from './customer-support.js';
+import {
   acknowledgeCommerceAgentOwnerIntroduction,
   claimCommerceAgentOwnerIntroduction,
   clearCommerceAgentOwnerPreferredAddress,
@@ -285,6 +301,7 @@ import {
   getChannelTurnRun,
   getUncertainChannelOutboxForTurn,
   CHANNEL_RELIABILITY_TERMINAL_STATUSES,
+  type ChannelOutboxItem,
 } from './channel-reliability-store.js';
 import { ChannelTurnRuntime } from './channel-turn-runtime.js';
 import { resolveStickyChannelOwner } from './channel-session-owner.js';
@@ -359,6 +376,7 @@ import {
   getUserContextIsolationConfig,
 } from './im-context-isolation.js';
 import { canSendCrossGroupMessage as canSendCrossGroupMessagePure } from './cross-group-acl.js';
+import { can, resourcesShareOrg } from './org-acl.js';
 import {
   canIpcActorAccessGroup,
   canIpcActorManageTask,
@@ -374,6 +392,14 @@ import {
   canAccessGroup,
 } from './web-context.js';
 import { resolveEffectiveAgentProfile } from './agent-profile-runtime.js';
+import { toContainerAgentProfile } from './container-agent-profile.js';
+import {
+  OrgCapabilityActorError,
+  resolveConversationMemberActorUserId,
+  resolveOrgEffectiveAgentProfile,
+  type OrgEffectiveCapabilities,
+  type ResolvedOrgAgentProfile,
+} from './org-effective-capabilities.js';
 import {
   AgentBuilderTurnRegistry,
   agentBuilderTurnScope,
@@ -2239,22 +2265,33 @@ function resolveOwnerHomeFolder(group: RegisteredGroup): string {
   return group.folder;
 }
 
-function toContainerAgentProfile(
-  profile: AgentProfile | undefined,
-): ContainerInput['agentProfile'] | undefined {
-  profile = resolveEffectiveAgentProfile(profile);
-  if (!profile) return undefined;
-  return {
-    id: profile.id,
-    name: profile.name,
-    version: profile.version,
-    isDefault: profile.is_default,
-    identityHash: profile.identity_hash,
-    identityPrompt: buildAgentProfilePrompt(profile),
-    includeClaudePreset: profile.prompt_mode === 'append',
-    modelConfigId: profile.model_config_id,
-    runtimePolicy: profile.runtime_policy,
-  };
+/**
+ * Platform layer first, then the organization ceiling. A member identity with
+ * no resolvable actor refuses the turn; it never falls back to service.
+ */
+function resolveTurnOrgProfile(
+  rawProfile: AgentProfile | undefined,
+  options: { actorUserId?: string | null },
+):
+  | Pick<ResolvedOrgAgentProfile, 'profile' | 'capabilities'>
+  | { refused: true }
+  | undefined {
+  if (!rawProfile) return undefined;
+  try {
+    const resolved = resolveOrgEffectiveAgentProfile(rawProfile, options);
+    return resolved
+      ? { profile: resolved.profile, capabilities: resolved.capabilities }
+      : undefined;
+  } catch (err) {
+    if (err instanceof OrgCapabilityActorError) {
+      logger.warn(
+        { profileId: rawProfile.id },
+        'Member-type AgentProfile has no organization actor; refusing run',
+      );
+      return { refused: true };
+    }
+    throw err;
+  }
 }
 
 async function resolveCommerceAgentOwnerProfileForTurn(input: {
@@ -2576,7 +2613,8 @@ async function deliverScopedChannelOutput(
   input: {
     kind: 'text' | 'card' | 'image' | 'file';
     payload: unknown;
-    send: () => Promise<void>;
+    /** Receives the durable row so providers can dedup on its key. */
+    send: (item: ChannelOutboxItem) => Promise<void>;
   },
 ): Promise<boolean | null> {
   if (!ref) return null;
@@ -2661,7 +2699,7 @@ async function deliverScopedChannelOutput(
       mode: 'single',
       send: async ({ item }) => {
         // deliverChannelOutboxItem persists `sending` before entering here.
-        await input.send();
+        await input.send(item);
         return {
           providerMessageId: syntheticChannelProviderAck({
             turnRunId: scope.turnRunId,
@@ -2750,7 +2788,11 @@ async function sendImWithRetry(
             deliveryOptions?.presentation,
             outboxMetadata,
           ),
-          send: () => imManager.sendMessage(imJid, text, [], deliveryOptions),
+          send: (item) =>
+            imManager.sendMessage(imJid, text, [], {
+              ...deliveryOptions,
+              providerDedupKey: item.idempotencyKey,
+            }),
         },
       );
       ok = delivered === true;
@@ -3479,6 +3521,96 @@ async function clearSessionRuntimeFiles(
  * Returns a reply string on success, or null if command not recognized.
  * @param senderImId 发送者的 IM 标识符（如飞书 open_id），由支持的 IM 通道传入
  */
+
+/** Whether an IM chat belongs to a team organization. */
+function isTeamImGroup(chatJid: string): boolean {
+  const orgId = readResourceOrgId('group', chatJid);
+  return Boolean(orgId && !orgId.startsWith('personal:'));
+}
+
+/**
+ * Resolve the native IM sender through the channel account's member mapping and
+ * check the source workspace's channel.manage permission.
+ */
+function imSenderCanManageChannel(
+  chatJid: string,
+  senderImId?: string,
+): boolean {
+  if (!senderImId) return false;
+  const accountId =
+    (registeredGroups[chatJid] ?? getRegisteredGroup(chatJid))
+      ?.channel_account_id ??
+    parseChannelAddress(chatJid)?.channelAccountId ??
+    null;
+  if (!accountId) return false;
+  const identity = getOrgMemberImIdentity(accountId, senderImId);
+  if (!identity) return false;
+  const user = getUserById(identity.user_id);
+  return Boolean(
+    user && can(user, { type: 'group', id: chatJid }, 'channel.manage'),
+  );
+}
+
+/** Base workspace JID that an IM slash command would act on. */
+function imCommandTargetBaseJid(
+  chatJid: string,
+  group: RegisteredGroup | undefined,
+): string | null {
+  if (!group) return null;
+  if (group.target_agent_id) {
+    return getAgent(group.target_agent_id)?.chat_jid ?? null;
+  }
+  return group.target_main_jid ?? chatJid;
+}
+
+/**
+ * Control-plane permission required by an owner-gated IM command. Mirrors the
+ * REST routes: source channel.manage plus the target's workspace.edit.
+ */
+function imCommandActorAllowed(
+  user: { id: string },
+  cmd: string,
+  chatJid: string,
+  group: RegisteredGroup,
+): boolean {
+  const sourceManage = () =>
+    can(user, { type: 'group', id: chatJid }, 'channel.manage');
+  const targetBase = imCommandTargetBaseJid(chatJid, group);
+  const targetEdit = () =>
+    Boolean(targetBase) &&
+    can(user, { type: 'group', id: targetBase! }, 'workspace.edit');
+  switch (cmd) {
+    case 'clear':
+      return targetEdit();
+    case 'bind':
+    case 'unbind':
+      return sourceManage() && targetEdit();
+    case 'release_owner':
+      return sourceManage();
+    case 'new': {
+      const orgId = readResourceOrgId('group', chatJid);
+      return (
+        sourceManage() &&
+        Boolean(orgId) &&
+        can(user, { type: 'org', id: orgId! }, 'workspace.create')
+      );
+    }
+    case 'sw':
+    case 'spawn': {
+      if (!targetEdit() || !targetBase) return false;
+      const targetGroup = getRegisteredGroup(targetBase);
+      const profileId = targetGroup
+        ? getWorkspaceAgentProfileId(targetGroup.folder)
+        : undefined;
+      return (
+        !profileId || can(user, { type: 'profile', id: profileId }, 'agent.use')
+      );
+    }
+    default:
+      return false;
+  }
+}
+
 async function handleCommand(
   chatJid: string,
   command: string,
@@ -3494,6 +3626,26 @@ async function handleCommand(
   // /owner_mention stays open as the bootstrap path for unowned groups).
   let group = registeredGroups[chatJid] ?? getRegisteredGroup(chatJid);
 
+  // Resolve the real IM sender to an organization member. Commands are
+  // authorized through that member's current role permissions; the legacy
+  // owner_im_id comparison only remains as the fallback for a personal
+  // organization whose account owner is the recorded sender.
+  const sourceAccountId =
+    group?.channel_account_id ??
+    parseChannelAddress(chatJid)?.channelAccountId ??
+    null;
+  const senderIdentity =
+    sourceAccountId && senderImId
+      ? getOrgMemberImIdentity(sourceAccountId, senderImId)
+      : undefined;
+  const senderActor = senderIdentity
+    ? getUserById(senderIdentity.user_id)
+    : undefined;
+  const sourceOrgId = readResourceOrgId('group', chatJid);
+  const isTeamSource = Boolean(
+    sourceOrgId && !sourceOrgId.startsWith('personal:'),
+  );
+
   // DM auto-claim: in a 1:1 IM chat the sender is unambiguously the owner, so
   // claim them on the first owner-required command instead of forcing a
   // separate /owner_mention (pure friction for a single-person DM). Group
@@ -3504,6 +3656,7 @@ async function handleCommand(
   if (
     OWNER_REQUIRED_IM_COMMANDS.has(cmd) &&
     group &&
+    !isTeamSource &&
     !group.owner_im_id &&
     group.owner_claim_source !== 'transfer_reset' &&
     senderImId &&
@@ -3518,7 +3671,26 @@ async function handleCommand(
     );
   }
 
-  const ownerCheck = checkImOwnerCommand(cmd, group, senderImId);
+  let orgAuthorized = false;
+  if (OWNER_REQUIRED_IM_COMMANDS.has(cmd)) {
+    if (senderIdentity) {
+      orgAuthorized = Boolean(
+        senderActor &&
+        group &&
+        imCommandActorAllowed(senderActor, cmd, chatJid, group),
+      );
+      if (!orgAuthorized) {
+        return '⚠️ 只有工作区 owner 才能执行此命令';
+      }
+    } else if (isTeamSource) {
+      // A team workspace must not fall back to a chat-level owner claim.
+      return '⚠️ 只有工作区 owner 才能执行此命令';
+    }
+  }
+
+  const ownerCheck = orgAuthorized
+    ? ({ ok: true } as const)
+    : checkImOwnerCommand(cmd, group, senderImId);
   if (!ownerCheck.ok) {
     return `⚠️ ${ownerCheck.reason}`;
   }
@@ -3958,10 +4130,15 @@ function handleRequireMentionCommand(
   // owner_im_id 已存在时，无论 activation_mode 是什么，非 owner 都不能改 activation_mode：
   // 否则任意成员可以 /require_mention false 把群从 auto/when_mentioned/owner_mentioned 翻成
   // always，相当于聊天提权。owner_im_id 未设置时仍放行（bootstrap path）。
-  if (group.owner_im_id) {
-    if (!senderImId || senderImId !== group.owner_im_id) {
-      return '⚠️ 只有工作区 owner 才能修改此设置';
-    }
+  const managesChannel = imSenderCanManageChannel(chatJid, senderImId);
+  if (isTeamImGroup(chatJid)) {
+    if (!managesChannel) return '⚠️ 只有工作区 owner 才能修改此设置';
+  } else if (
+    group.owner_im_id &&
+    !managesChannel &&
+    (!senderImId || senderImId !== group.owner_im_id)
+  ) {
+    return '⚠️ 只有工作区 owner 才能修改此设置';
   }
 
   const action = rawArgs.trim().toLowerCase();
@@ -4032,7 +4209,11 @@ function handleOwnerMentionCommand(
   // /owner_mention 覆盖已存在的 owner_im_id（哪怕群组当前是 'auto' / 'always' /
   // 'when_mentioned' 模式，owner_im_id 也可能由 /allow 回填或别处设置过）。
   // 当前 sender 就是 owner 本人时允许，保持幂等。
-  if (group.owner_im_id && group.owner_im_id !== senderImId) {
+  if (
+    group.owner_im_id &&
+    group.owner_im_id !== senderImId &&
+    !imSenderCanManageChannel(chatJid, senderImId)
+  ) {
     return '⚠️ 该群组已有 owner，无法重新认领';
   }
 
@@ -4097,11 +4278,13 @@ function handleAllowCommand(
     }
   }
 
-  if (!group.owner_im_id) {
-    return '尚未识别到 owner，请先向机器人发一条私信以完成身份识别';
-  }
-  if (group.owner_im_id !== senderImId) {
-    return '只有 bot owner 才能修改白名单';
+  if (!imSenderCanManageChannel(chatJid, senderImId)) {
+    if (!group.owner_im_id) {
+      return '尚未识别到 owner，请先向机器人发一条私信以完成身份识别';
+    }
+    if (group.owner_im_id !== senderImId) {
+      return '只有 bot owner 才能修改白名单';
+    }
   }
 
   const toAdd = (mentions ?? [])
@@ -4138,7 +4321,10 @@ function handleDisallowCommand(
   const group = registeredGroups[chatJid] ?? getRegisteredGroup(chatJid);
   if (!group) return '未找到当前会话';
 
-  if (!group.owner_im_id || group.owner_im_id !== senderImId) {
+  if (
+    !imSenderCanManageChannel(chatJid, senderImId) &&
+    (!group.owner_im_id || group.owner_im_id !== senderImId)
+  ) {
     return '只有 bot owner 才能修改白名单';
   }
   if (!group.sender_allowlist || group.sender_allowlist.length === 0) {
@@ -5702,12 +5888,21 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
     queue.setMessageRetrySnapshot(chatJid, retrySnapshot);
   }
 
-  const agentProfile = resolveEffectiveAgentProfile(
+  // The main workspace binding is service-only; a member profile here is a
+  // configuration error and refuses the turn.
+  const orgAgentProfile = resolveTurnOrgProfile(
     getAgentProfileForWorkspace(
       effectiveGroup.folder,
       effectiveGroup.created_by,
     ),
+    {},
   );
+  if (orgAgentProfile && 'refused' in orgAgentProfile) {
+    throw new Error(
+      '这个智能体需要组织成员身份，但当前工作区绑定无法解析出成员，已拒绝本轮运行。',
+    );
+  }
+  const agentProfile = orgAgentProfile?.profile;
   const interactionMode = resolveRuntimeInteractionMode(
     getWorkspaceInteractionMode(effectiveGroup.folder),
     { agentKind: 'main' },
@@ -9372,9 +9567,16 @@ async function runAgentTurn(
   const isHome = !!group.is_home;
   const owner = group.created_by ? getUserById(group.created_by) : undefined;
   const isAdminHome = isHome && owner?.role === 'admin';
-  const resolvedAgentProfile = resolveEffectiveAgentProfile(
+  const orgResolved = resolveTurnOrgProfile(
     agentProfile ?? getAgentProfileForWorkspace(group.folder, group.created_by),
+    {},
   );
+  if (orgResolved && 'refused' in orgResolved) {
+    throw new Error(
+      '这个智能体需要组织成员身份，但当前工作区绑定无法解析出成员，已拒绝本轮运行。',
+    );
+  }
+  const resolvedAgentProfile = orgResolved?.profile;
   const observabilityRunId = queue.getActiveQueryId(chatJid) ?? undefined;
   if (observabilityRunId || turnId) {
     startObservabilityRun(
@@ -9394,7 +9596,10 @@ async function runAgentTurn(
     { agentKind: 'main' },
   );
   const sessionId = sessions[group.folder];
-  const containerAgentProfile = toContainerAgentProfile(resolvedAgentProfile);
+  const containerAgentProfile = toContainerAgentProfile(
+    resolvedAgentProfile,
+    orgResolved?.capabilities,
+  );
   const rotateProviderAfterTurn = shouldRotatePoolProviderAfterTurn(
     group.folder,
     resolvedAgentProfile?.model_config_id,
@@ -9433,6 +9638,7 @@ async function runAgentTurn(
       status: t.status,
       next_run: t.next_run,
     })),
+    readResourceOrgId('group', chatJid),
   );
 
   // Update available groups snapshot (admin home only can see all groups)
@@ -9442,6 +9648,7 @@ async function runAgentTurn(
     isAdminHome,
     availableGroups,
     new Set(Object.keys(registeredGroups)),
+    readResourceOrgId('group', chatJid),
   );
 
   // Wrap onOutput to track session ID from streamed results
@@ -9979,9 +10186,12 @@ function canSendCrossGroupMessage(
   isAdminHome: boolean,
   isHome: boolean,
   sourceFolder: string,
-  sourceGroupEntry: RegisteredGroup | undefined,
+  sourceJid: string,
   targetGroup: RegisteredGroup | undefined,
+  targetJid?: string,
 ): boolean {
+  const sourceGroupEntry =
+    registeredGroups[sourceJid] ?? getRegisteredGroup(sourceJid);
   return canSendCrossGroupMessagePure(
     isAdminHome,
     isHome,
@@ -9989,6 +10199,14 @@ function canSendCrossGroupMessage(
     sourceGroupEntry,
     targetGroup,
     (jid) => registeredGroups[jid] ?? getRegisteredGroup(jid),
+    Boolean(
+      sourceJid &&
+      targetJid &&
+      resourcesShareOrg(
+        { type: 'group', id: sourceJid },
+        { type: 'group', id: targetJid },
+      ),
+    ),
   );
 }
 
@@ -10091,18 +10309,26 @@ function startIpcWatcher(): void {
 
   const fsp = fs.promises;
 
-  const processGroupIpc = async (sourceGroup: string) => {
-    if (shuttingDown) return;
-    // Determine if this IPC directory belongs to an admin home group
-    const sourceFolderEntries = Object.values(registeredGroups).filter(
-      (group) => group.folder === sourceGroup,
+  /**
+   * The IPC directory is keyed by folder; the owning channel JID is the home
+   * record when there is one. Resolved once at the watcher boundary so every
+   * downstream authorization check uses an explicit JID.
+   */
+  const preferredIpcSourceJid = (folder: string): string => {
+    const entries = Object.entries(registeredGroups).filter(
+      ([, group]) => group.folder === folder,
     );
-    // A home runtime can serve sibling channel JIDs that share its folder.
-    // Prefer the home record so folder-level IPC gets the identity of the
-    // process that actually owns it, independent of object insertion order.
+    return (
+      (entries.find(([, group]) => group.is_home) ?? entries[0])?.[0] ?? ''
+    );
+  };
+
+  const processGroupIpc = async (sourceGroup: string, sourceJid: string) => {
+    if (shuttingDown) return;
+    // Determine if this IPC directory belongs to an admin home group. The
+    // caller supplies the JID explicitly; the entry is looked up by it.
     const sourceGroupEntry =
-      sourceFolderEntries.find((group) => group.is_home) ??
-      sourceFolderEntries[0];
+      registeredGroups[sourceJid] ?? getRegisteredGroup(sourceJid);
     const sourceOwner = sourceGroupEntry?.created_by
       ? getUserById(sourceGroupEntry.created_by)
       : undefined;
@@ -10185,7 +10411,9 @@ function startIpcWatcher(): void {
       // Process messages from this group's IPC directory
       try {
         const messageEntries = await fsp.readdir(messagesDir);
-        const messageFiles = messageEntries.filter((f) => f.endsWith('.json'));
+        const messageFiles = sortIpcRequestFileNames(
+          messageEntries.filter((f) => f.endsWith('.json')),
+        );
         for (const file of messageFiles) {
           const filePath = path.join(messagesDir, file);
           let messageRequestId: string | undefined;
@@ -10275,8 +10503,9 @@ function startIpcWatcher(): void {
                 isAdminHome,
                 isHome,
                 sourceGroup,
-                sourceGroupEntry,
+                sourceJid,
                 targetGroup,
+                data.chatJid,
               );
               const hostOutputRoute = routeHostIpcOutput(
                 {
@@ -10772,8 +11001,9 @@ function startIpcWatcher(): void {
                   isAdminHome,
                   isHome,
                   sourceGroup,
-                  sourceGroupEntry,
+                  sourceJid,
                   targetGroup,
+                  data.chatJid,
                 )
               ) {
                 try {
@@ -11159,35 +11389,7 @@ function startIpcWatcher(): void {
         });
 
         // 清理孤儿结果文件（容器崩溃或超时后残留，超过 10 分钟自动删除）
-        const RESULT_FILE_PREFIXES = [
-          'install_skill_result_',
-          'uninstall_skill_result_',
-          'list_tasks_result_',
-          'schedule_task_result_',
-          'cancel_task_result_',
-          'pause_task_result_',
-          'resume_task_result_',
-          'update_task_result_',
-          'run_task_now_result_',
-          'stop_task_run_result_',
-          'restore_task_result_',
-          'list_task_runs_result_',
-          'send_file_result_',
-          'discord_get_history_result_',
-          'discord_get_channel_info_result_',
-          'discord_get_server_info_result_',
-          'agent_profile_list_result_',
-          'agent_profile_get_result_',
-          'agent_profile_draft_get_result_',
-          'agent_capability_catalog_result_',
-          'agent_profile_prepare_result_',
-          'agent_profile_publish_result_',
-          'agent_profile_discard_result_',
-          'workspace_memory_result_',
-          'commerceagent_owner_profile_result_',
-        ];
-        const isResultFile = (name: string) =>
-          RESULT_FILE_PREFIXES.some((p) => name.startsWith(p));
+        const isResultFile = isIpcResultFileName;
 
         for (const entry of allEntries) {
           if (
@@ -11211,14 +11413,16 @@ function startIpcWatcher(): void {
           }
         }
 
-        const taskFiles = allEntries
-          .filter(
-            (entry) =>
-              entry.isFile() &&
-              entry.name.endsWith('.json') &&
-              !isResultFile(entry.name),
-          )
-          .map((entry) => entry.name);
+        const taskFiles = sortIpcRequestFileNames(
+          allEntries
+            .filter(
+              (entry) =>
+                entry.isFile() &&
+                entry.name.endsWith('.json') &&
+                !isResultFile(entry.name),
+            )
+            .map((entry) => entry.name),
+        );
         for (const file of taskFiles) {
           const filePath = path.join(tasksDir, file);
           let parsedData: { type?: string; requestId?: string } | undefined;
@@ -11234,6 +11438,7 @@ function startIpcWatcher(): void {
               isAdminHome,
               isHome,
               sourceGroupEntry,
+              sourceJid,
               tasksDir,
               ipcAgentId,
               ipcTaskId,
@@ -11358,7 +11563,10 @@ function startIpcWatcher(): void {
 
   // Initialize the event-driven IPC watcher manager
   ipcWatcherManager = new IpcWatcherManager();
-  ipcWatcherManager.bind(processGroupIpc, processIpcFilesFull);
+  ipcWatcherManager.bind(
+    (folder) => processGroupIpc(folder, preferredIpcSourceJid(folder)),
+    processIpcFilesFull,
+  );
 
   // Initial full scan
   processIpcFilesFull().catch((err) => {
@@ -11536,6 +11744,11 @@ async function processTaskIpc(
     // For list_tasks
     isAdminHome?: boolean;
     includeDeleted?: boolean;
+    // For customer-service side effects (refund request / human handoff)
+    order_id?: string;
+    amount?: number;
+    currency?: string;
+    reason?: string;
     // For discord_get_history
     limit?: number;
     before?: string;
@@ -11586,6 +11799,7 @@ async function processTaskIpc(
   isAdminHome: boolean, // Whether source is admin home container
   isHome: boolean, // Whether source is a home container
   sourceGroupEntry: RegisteredGroup | undefined, // Source group's registered entry
+  sourceJid: string, // Explicit source channel JID (no folder inference)
   tasksDir: string, // The exact ipcRoot/tasks dir the request was read from (for result write-back)
   ipcAgentId: string | null = null, // Non-null when IPC comes from a conversation agent
   ipcTaskId: string | null = null, // Non-null for an isolated scheduled-task run namespace
@@ -11612,13 +11826,24 @@ async function processTaskIpc(
       return { id: actor.id, role: actor.role, status: actor.status };
     },
     canAccessGroup,
+    canManageTask: (actor, task) => {
+      if (!task.id) return false;
+      const row = getTaskById(task.id);
+      return Boolean(
+        row &&
+        row.chat_jid === task.chat_jid &&
+        row.group_folder === task.group_folder &&
+        can({ id: actor.id }, { type: 'task', id: task.id }, 'task.manage'),
+      );
+    },
   };
   const ipcActorCanAccessGroupJid = (targetJid: string): boolean =>
     canIpcActorAccessGroup(sourceGroup, targetJid, taskAclDeps);
   const ipcActorCanManageTask = (task: {
+    id?: string;
     group_folder: string;
     chat_jid: string;
-  }): boolean => canIpcActorManageTask(sourceGroup, task, taskAclDeps);
+  }): boolean => canIpcActorManageTask(task, taskAclDeps);
 
   const requireAgentBuilderActor = (): AgentBuilderActor => {
     const ownerId = sourceGroupEntry?.created_by;
@@ -11769,6 +11994,26 @@ async function processTaskIpc(
     };
     return { user, workspaceJid, activeTurn, context };
   };
+
+  // Agent-authored customer-service side effects (refund requests, human
+  // handoffs) are scoped to the Workspace whose IPC directory delivered the
+  // request. The runner cannot name another Workspace, and a runner-supplied
+  // chatJid is kept only when it really belongs to this Workspace. Built on
+  // demand so ordinary IPC traffic pays no extra session lookup.
+  // The organization comes from the delivering Workspace registration, the
+  // same org_id the org ACL uses to authorize reads of these rows.
+  const customerSupportActor = (): CustomerSupportActor => ({
+    groupFolder: sourceGroup,
+    orgId: readResourceOrgId('group', sourceJid),
+    agentId: ipcAgentId,
+    sessionId: getSession(sourceGroup, ipcAgentId ?? undefined) ?? null,
+    createdBy: sourceGroupEntry?.created_by ?? null,
+    chatJid:
+      typeof data.chatJid === 'string' &&
+      getJidsByFolder(sourceGroup).includes(data.chatJid)
+        ? data.chatJid
+        : null,
+  });
 
   switch (data.type) {
     case 'commerceagent_owner_profile': {
@@ -13337,6 +13582,7 @@ async function processTaskIpc(
         sourceGroup,
         sourceGroupEntry,
         isAdminHome,
+        tasksDir,
       );
       break;
 
@@ -13570,7 +13816,8 @@ async function processTaskIpc(
           );
           break;
         }
-        const tasksDir = path.join(DATA_DIR, 'ipc', sourceGroup, 'tasks');
+        // Reply into the exact tasks dir the request came from, so sub-agent
+        // and isolated-task runners see it (see writeTaskResult).
         const tasksDirResolved = path.resolve(tasksDir);
         const resultFileName = `install_skill_result_${requestId}.json`;
         const resultFilePath = path.resolve(tasksDir, resultFileName);
@@ -13647,7 +13894,8 @@ async function processTaskIpc(
           );
           break;
         }
-        const tasksDir = path.join(DATA_DIR, 'ipc', sourceGroup, 'tasks');
+        // Reply into the exact tasks dir the request came from, so sub-agent
+        // and isolated-task runners see it (see writeTaskResult).
         const tasksDirResolved = path.resolve(tasksDir);
         const resultFileName = `uninstall_skill_result_${requestId}.json`;
         const resultFilePath = path.resolve(tasksDir, resultFileName);
@@ -13723,8 +13971,9 @@ async function processTaskIpc(
             isAdminHome,
             isHome,
             sourceGroup,
-            sourceGroupEntry,
+            sourceJid,
             targetGroup,
+            data.chatJid,
           )
         ) {
           logger.warn(
@@ -14027,6 +14276,68 @@ async function processTaskIpc(
       }
       break;
 
+    case 'create_refund_request': {
+      if (!data.requestId || !SAFE_REQUEST_ID_RE.test(data.requestId)) {
+        logger.warn(
+          { sourceGroup, requestId: data.requestId },
+          'Rejected create_refund_request with invalid requestId',
+        );
+        break;
+      }
+      try {
+        writeTaskResult(
+          tasksDir,
+          'create_refund_request',
+          data.requestId,
+          handleCreateRefundRequestIpc(
+            customerSupportActor(),
+            data as Record<string, unknown>,
+          ),
+        );
+      } catch (err) {
+        logger.error(
+          { err, sourceGroup },
+          'Failed to record refund request from IPC',
+        );
+        writeTaskResult(tasksDir, 'create_refund_request', data.requestId, {
+          success: false,
+          error: 'Failed to record refund request.',
+        });
+      }
+      break;
+    }
+
+    case 'escalate_to_human': {
+      if (!data.requestId || !SAFE_REQUEST_ID_RE.test(data.requestId)) {
+        logger.warn(
+          { sourceGroup, requestId: data.requestId },
+          'Rejected escalate_to_human with invalid requestId',
+        );
+        break;
+      }
+      try {
+        writeTaskResult(
+          tasksDir,
+          'escalate_to_human',
+          data.requestId,
+          handleEscalateToHumanIpc(
+            customerSupportActor(),
+            data as Record<string, unknown>,
+          ),
+        );
+      } catch (err) {
+        logger.error(
+          { err, sourceGroup },
+          'Failed to record human handoff from IPC',
+        );
+        writeTaskResult(tasksDir, 'escalate_to_human', data.requestId, {
+          success: false,
+          error: 'Failed to record human handoff.',
+        });
+      }
+      break;
+    }
+
     default:
       logger.warn({ type: data.type }, 'Unknown IPC task type');
   }
@@ -14048,6 +14359,7 @@ async function handleDiscordIpcRequest(
   sourceGroup: string,
   sourceGroupEntry: RegisteredGroup | undefined,
   isAdminHome: boolean,
+  tasksDir: string,
 ): Promise<void> {
   const requestId = data.requestId;
   if (!requestId || !SAFE_REQUEST_ID_RE.test(requestId)) {
@@ -14058,7 +14370,6 @@ async function handleDiscordIpcRequest(
     return;
   }
 
-  const tasksDir = path.join(DATA_DIR, 'ipc', sourceGroup, 'tasks');
   const tasksDirResolved = path.resolve(tasksDir);
   const resultFileName = `${data.type}_result_${requestId}.json`;
   const resultFilePath = path.resolve(tasksDir, resultFileName);
@@ -14346,12 +14657,37 @@ async function processAgentConversationTurn(
   updateAgentStatus(agentId, 'running');
   broadcastAgentStatus(chatJid, agentId, 'running', agent.name, agent.prompt);
 
-  const agentProfile = resolveEffectiveAgentProfile(
-    getAgentProfileForWorkspace(
-      effectiveGroup.folder,
-      effectiveGroup.created_by,
-    ),
+  // A member-type conversation has exactly one user: its creator. The actor is
+  // only resolved when this turn's source is that person; IM group/topic
+  // contexts are refused outright because no single member owns them.
+  const boundAgentProfile = getAgentProfileForWorkspace(
+    effectiveGroup.folder,
+    effectiveGroup.created_by,
+    agentId,
   );
+  const profileChannelContext = resolveBatchChannelContext(
+    missedMessages,
+    chatJid,
+    agentId,
+  );
+  const orgActorUserId =
+    boundAgentProfile?.run_as === 'member'
+      ? resolveConversationMemberActorUserId({
+          runtimeAgentId: agentId,
+          channelContext: profileChannelContext,
+          messageSenders: missedMessages.map((message) => message.sender),
+        })
+      : undefined;
+  const orgAgentProfile = resolveTurnOrgProfile(boundAgentProfile, {
+    actorUserId: orgActorUserId,
+  });
+  if (orgAgentProfile && 'refused' in orgAgentProfile) {
+    throw new Error(
+      '这个智能体需要组织成员身份，但当前会话无法解析出成员，已拒绝本轮运行。',
+    );
+  }
+  const agentProfile = orgAgentProfile?.profile;
+  const agentCapabilities = orgAgentProfile?.capabilities;
   const interactionMode = resolveRuntimeInteractionMode(
     getWorkspaceInteractionMode(effectiveGroup.folder),
     { agentKind: agent.kind },
@@ -16553,7 +16889,7 @@ async function processAgentConversationTurn(
       agentId,
       agentName: agent.name,
       images: imagesForAgent,
-      agentProfile: toContainerAgentProfile(agentProfile),
+      agentProfile: toContainerAgentProfile(agentProfile, agentCapabilities),
     };
 
     // Write tasks/groups snapshots
@@ -16570,6 +16906,7 @@ async function processAgentConversationTurn(
         status: t.status,
         next_run: t.next_run,
       })),
+      readResourceOrgId('group', agent.chat_jid),
     );
     const availableGroups = getAvailableGroups();
     writeGroupsSnapshot(
@@ -16577,6 +16914,7 @@ async function processAgentConversationTurn(
       isAdminHome,
       availableGroups,
       new Set(Object.keys(registeredGroups)),
+      readResourceOrgId('group', agent.chat_jid),
     );
 
     const ownerHomeFolder = resolveOwnerHomeFolder(effectiveGroup);
@@ -19296,6 +19634,7 @@ function resolveChannelAccountWorkspace(account: ChannelAccount): {
   return resolveChannelAccountFallbackWorkspace(account, {
     getGroup: getRegisteredGroup,
     getHome: getUserHomeGroup,
+    getOrgId: readResourceOrgId,
   });
 }
 
@@ -21698,8 +22037,33 @@ async function main(): Promise<void> {
       'Channel outbox recovered retryable pre-send work',
     );
   }
-  channelReliabilityRecoveryLoop =
-    startChannelReliabilityRecoveryLoop(imManager);
+  // Rows created before this marker were sent without a Feishu dedup uuid
+  // and must never be replayed automatically.
+  let feishuDedupSince = getRouterState(FEISHU_DEDUP_SINCE_STATE_KEY);
+  if (!feishuDedupSince) {
+    feishuDedupSince = new Date().toISOString();
+    setRouterState(FEISHU_DEDUP_SINCE_STATE_KEY, feishuDedupSince);
+  }
+  const outboxReplayOwner = `outbox-replay:${process.pid}:${crypto.randomUUID()}`;
+  channelReliabilityRecoveryLoop = startChannelReliabilityRecoveryLoop(
+    imManager,
+    {
+      afterPass: async () => {
+        const replay = await replayUncertainFeishuTextOutbox({
+          dedupSince: feishuDedupSince,
+          owner: outboxReplayOwner,
+          isChannelAvailable: (jid) => imManager.isChannelAvailableForJid(jid),
+          isReplayEndpointDeterministic: (jid) =>
+            imManager.isProviderDedupReplayDeterministic(jid),
+          sendText: (jid, text, options) =>
+            imManager.sendMessage(jid, text, [], options),
+        });
+        if (replay.delivered > 0 || replay.stillUncertain > 0) {
+          logger.info(replay, 'Uncertain Feishu text replay pass');
+        }
+      },
+    },
+  );
   unsubscribeChannelReadyRecovery = imManager.onChannelReady(() => {
     void channelReliabilityRecoveryLoop?.trigger();
   });

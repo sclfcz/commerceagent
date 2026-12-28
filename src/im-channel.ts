@@ -239,6 +239,8 @@ export interface IMChannel {
     chat_mode?: string;
     group_message_type?: string;
   } | null>;
+  /** See FeishuConnection.isDedupReplayDeterministic. */
+  isDedupReplayDeterministic?(chatId: string): boolean;
   /** Execute a credential-free operation through this exact Feishu Bot. */
   executeFeishuCapability?(
     context: ChannelTurnContext,
@@ -249,6 +251,12 @@ export interface IMChannel {
 export interface ChannelMessageDeliveryOptions {
   /** `native` avoids bot/card presentation for Proactive-mode workspace Agents. */
   presentation?: 'default' | 'native';
+  /**
+   * Stable key of the durable outbox row this send belongs to. Providers with
+   * request-level dedup (Feishu `uuid`) derive one key per physical message
+   * from it, so a repeat of the same send cannot post a second copy.
+   */
+  providerDedupKey?: string;
 }
 
 // ─── Channel Registry ───────────────────────────────────────────
@@ -322,6 +330,10 @@ export function createFeishuChannel(config: FeishuConnectionConfig): IMChannel {
         await inner.stop();
         inner = null;
       }
+    },
+
+    isDedupReplayDeterministic(chatId: string): boolean {
+      return inner?.isDedupReplayDeterministic(chatId) ?? false;
     },
 
     async sendMessage(

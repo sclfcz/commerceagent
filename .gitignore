@@ -1,6 +1,7 @@
 # Dependencies
 node_modules/
 happyclaw-resume-skill/
+面试准备/
 
 # Build output
 dist/
@@ -50,7 +51,11 @@ test-results/
 /inbox-after-readall.png
 
 # Local tooling metadata
-.claude/
+.claude/*
+# Shared verification skill is tracked; other local skills stay ignored.
+!.claude/skills/
+.claude/skills/*
+!.claude/skills/verify-commerceagent/
 .mcp.json
 /.omc/
 .trae/
@@ -84,3 +89,9 @@ desktop/.metadata_never_index
 /benchmarks/results/
 /benchmarks/*.local.yaml
 /benchmarks/*.local.json
+
+# Local skill bundles
+ego-browser-skill.zip
+
+# verify-commerceagent evidence
+.verify-artifacts/

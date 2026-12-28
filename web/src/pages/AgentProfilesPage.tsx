@@ -3,6 +3,7 @@ import {
   useBeforeUnload,
   useBlocker,
   useLocation,
+  useNavigate,
   useSearchParams,
   type BlockerFunction,
 } from 'react-router-dom';
@@ -50,6 +51,7 @@ import {
   type HostSkillSaveStatus,
 } from '../components/agents/AgentSkillsPolicyEditor';
 import { PolicyResourcePicker } from '../components/agents/PolicyResourcePicker';
+import { AgentRunIdentityEditor } from '../components/agents/AgentRunIdentityEditor';
 import { EmojiAvatar } from '../components/common/EmojiAvatar';
 import { EmojiPicker } from '../components/common/EmojiPicker';
 import { ColorPicker } from '../components/common/ColorPicker';
@@ -58,6 +60,7 @@ import { useAgentProfilesStore } from '../stores/agent-profiles';
 import { useAuthStore } from '../stores/auth';
 import { useSkillsStore } from '../stores/skills';
 import { useMcpServersStore } from '../stores/mcp-servers';
+import { useOrgStore } from '../stores/org';
 import type { ApiError } from '../api/client';
 import {
   buildMcpPolicyOptions,
@@ -69,6 +72,7 @@ import {
   type AgentProfilePromptMode,
   type AgentContextSource,
   type AgentProfileRuntimePolicy,
+  type AgentProfileRunAs,
   type ProviderSessionContinuity,
 } from '../types';
 import { getCustomAgentProfiles } from '../utils/agent-product';
@@ -85,6 +89,13 @@ import {
   skillSelectionError,
   type RuntimePolicyMode,
 } from '../utils/agent-runtime-policy';
+
+function sameStringSet(left: readonly string[], right: readonly string[]) {
+  if (left.length !== right.length) return false;
+  const a = [...left].sort();
+  const b = [...right].sort();
+  return a.every((value, index) => value === b[index]);
+}
 
 const DEFAULT_RUNTIME_POLICY: AgentProfileRuntimePolicy = {
   reasoning: { effort: 'inherit' },
@@ -226,6 +237,7 @@ function ModelConfigContinuityNote({
 
 export function AgentProfilesPage() {
   const location = useLocation();
+  const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const navigationGuardRef = useRef(createUnsavedNavigationGuard());
   const setAllowedSearchParams = useCallback(
@@ -314,6 +326,8 @@ export function AgentProfilesPage() {
   );
   const [mcpMode, setMcpMode] = useState<RuntimePolicyMode>('inherit');
   const [mcpIds, setMcpIds] = useState<string[]>([]);
+  const [runAs, setRunAs] = useState<AgentProfileRunAs>('service');
+  const [serviceGrants, setServiceGrants] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
   const [creating, setCreating] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -346,6 +360,14 @@ export function AgentProfilesPage() {
   };
   const isAdmin = useAuthStore((state) => state.user?.role === 'admin');
   const mainAppearance = useAuthStore((state) => state.appearance);
+  // Agent profiles are scoped to the organization selected in the switcher.
+  const requestedOrgId = useOrgStore((state) => state.requestedOrgId);
+  const orgContext = useOrgStore((state) => state.current);
+  const orgCanEditAgents = orgContext
+    ? orgContext.permissions.includes('agent.edit')
+    : null;
+  const orgCapabilityOptions = orgContext?.capability_options ?? [];
+  const isPersonalOrg = orgContext?.org.is_personal ?? true;
 
   const customProfiles = useMemo(
     () => getCustomAgentProfiles(profiles),
@@ -362,8 +384,12 @@ export function AgentProfilesPage() {
   const loadMcpServers = useMcpServersStore((state) => state.loadServers);
 
   useEffect(() => {
+    // Switching organizations changes the profile list; drop the selection so
+    // a profile from the previous organization is never edited by accident.
+    setSelectedId(null);
+    setCreatePanelOpen(false);
     void loadProfiles();
-  }, [loadProfiles]);
+  }, [loadProfiles, requestedOrgId]);
 
   useEffect(() => {
     void loadSkills();
@@ -551,6 +577,8 @@ export function AgentProfilesPage() {
       setAvatarUrl(null);
       setAvatarStyleOpen(false);
       applyRuntimePolicyToForm(DEFAULT_RUNTIME_POLICY);
+      setRunAs('service');
+      setServiceGrants([]);
       return;
     }
     setName(selected.name);
@@ -567,6 +595,8 @@ export function AgentProfilesPage() {
     setAvatarUrl(selected.avatar_url);
     setAvatarStyleOpen(!!(selected.avatar_emoji || selected.avatar_color));
     applyRuntimePolicyToForm(selected.runtime_policy);
+    setRunAs(selected.run_as ?? 'service');
+    setServiceGrants(selected.service_grants ?? []);
   }, [draftMode, selected?.id]);
 
   useEffect(() => {
@@ -589,6 +619,8 @@ export function AgentProfilesPage() {
         selected.model_config_id ||
       avatarEmoji !== selected.avatar_emoji ||
       avatarColor !== selected.avatar_color ||
+      runAs !== (selected.run_as ?? 'service') ||
+      !sameStringSet(serviceGrants, selected.service_grants ?? []) ||
       !sameRuntimePolicy(currentRuntimePolicy, selected.runtime_policy));
 
   const draftDirty =
@@ -602,6 +634,8 @@ export function AgentProfilesPage() {
       modelConfigId !== 'inherit' ||
       avatarEmoji !== null ||
       avatarColor !== null ||
+      runAs !== 'service' ||
+      serviceGrants.length > 0 ||
       !sameRuntimePolicy(currentRuntimePolicy, DEFAULT_RUNTIME_POLICY));
   const createDirty =
     createPanelOpen && !draftMode && createDescription.trim().length > 0;
@@ -839,6 +873,8 @@ export function AgentProfilesPage() {
         avatar_emoji: avatarEmoji,
         avatar_color: avatarColor,
         model_config_id: modelConfigId === 'inherit' ? null : modelConfigId,
+        run_as: runAs,
+        service_grants: runAs === 'service' ? serviceGrants : [],
         runtime_policy: currentRuntimePolicy,
       });
       setCreateDescription('');
@@ -881,6 +917,15 @@ export function AgentProfilesPage() {
         modelConfigId === 'inherit' ? null : modelConfigId;
       if (persistedModelConfigId !== selected.model_config_id) {
         changes.model_config_id = persistedModelConfigId;
+      }
+      if (runAs !== (selected.run_as ?? 'service')) {
+        changes.run_as = runAs;
+      }
+      // Switching to a member identity must clear the service grants in the
+      // same request; the server rejects member profiles with grants.
+      const nextServiceGrants = runAs === 'service' ? serviceGrants : [];
+      if (!sameStringSet(nextServiceGrants, selected.service_grants ?? [])) {
+        changes.service_grants = nextServiceGrants;
       }
       if (!sameRuntimePolicy(currentRuntimePolicy, selected.runtime_policy)) {
         changes.runtime_policy = currentRuntimePolicy;
@@ -1194,11 +1239,17 @@ export function AgentProfilesPage() {
     try {
       const latestGovernance = await loadProfileGovernance(selected.id);
       if (latestGovernance.workspaces.length > 0) {
+        const workspaceTargets = profiles.filter(
+          (profile) =>
+            profile.id !== selected.id &&
+            (profile.run_as ?? 'service') === 'service',
+        );
         const fallback =
-          customProfiles.find((profile) => profile.id !== selected.id) ??
-          profiles.find(
-            (profile) => profile.id !== selected.id && profile.is_default,
-          );
+          customProfiles.find(
+            (profile) =>
+              profile.id !== selected.id &&
+              (profile.run_as ?? 'service') === 'service',
+          ) ?? workspaceTargets.find((profile) => profile.is_default);
         if (!fallback) {
           toast.error('没有可迁移工作区的目标智能体');
           return;
@@ -1240,6 +1291,34 @@ export function AgentProfilesPage() {
       setDeleting(false);
     }
   };
+
+  if (orgCanEditAgents === false) {
+    // Display-only guard: the server rejects every write without `agent.edit`.
+    // Showing the editor would only produce confusing 404s on data it cannot
+    // read, so operators and support get a direct explanation instead.
+    return (
+      <div className="min-h-full bg-background px-4 py-6 sm:px-6 lg:px-8">
+        <div className="mx-auto max-w-2xl rounded-xl border border-border bg-card p-6">
+          <h1 className="text-lg font-semibold text-foreground">
+            当前岗位不能编辑智能体
+          </h1>
+          <p className="mt-2 text-sm leading-6 text-muted-foreground">
+            {orgContext?.role
+              ? `你在「${orgContext.org.name}」的岗位是「${orgContext.role.name}」，没有 agent.edit 权限。`
+              : '你的组织岗位没有 agent.edit 权限。'}
+            可以继续在会话中使用智能体；需要修改提示词或能力时请让店长或管理员调整岗位。
+          </p>
+          <Button
+            className="mt-4"
+            variant="outline"
+            onClick={() => navigate('/chat')}
+          >
+            返回工作台
+          </Button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-full bg-background lg:flex">
@@ -2077,6 +2156,15 @@ export function AgentProfilesPage() {
                         </div>
                       </section>
 
+                      <AgentRunIdentityEditor
+                        runAs={runAs}
+                        onRunAsChange={setRunAs}
+                        grants={serviceGrants}
+                        onGrantsChange={setServiceGrants}
+                        options={orgCapabilityOptions}
+                        isPersonalOrg={isPersonalOrg}
+                      />
+
                       <div className="border-t border-border pt-5">
                         <div className="flex min-h-14 items-start justify-between gap-5">
                           <div className="min-w-0">
@@ -2327,7 +2415,11 @@ export function AgentProfilesPage() {
                 </SelectTrigger>
                 <SelectContent>
                   {profiles
-                    .filter((profile) => profile.id !== selected?.id)
+                    .filter(
+                      (profile) =>
+                        profile.id !== selected?.id &&
+                        (profile.run_as ?? 'service') === 'service',
+                    )
                     .map((profile) => (
                       <SelectItem key={profile.id} value={profile.id}>
                         {profile.is_default ? '主智能体' : profile.name}

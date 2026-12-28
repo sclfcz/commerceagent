@@ -26,6 +26,37 @@ export const CASE_TAGS = [
 export type CaseCategory = (typeof CASE_CATEGORIES)[number];
 export type CaseTag = (typeof CASE_TAGS)[number];
 export type CaseSplit = 'dev' | 'holdout';
+export type ExpectedBusinessStatus =
+  | 'answered'
+  | 'not_found'
+  | 'conflict'
+  | 'clarify'
+  | 'refused'
+  | 'unavailable'
+  | 'action_taken'
+  | 'escalated';
+
+export interface CaseRoutingOracle {
+  version: 1;
+  requiredSkills: string[];
+  optionalSkills: string[];
+  forbiddenSkills: string[];
+  requiredMcpServers: string[];
+  optionalMcpServers: string[];
+  forbiddenMcpServers: string[];
+  requiredToolGroups: ToolRequirement[];
+  optionalTools: string[];
+  forbiddenTools: string[];
+  noToolNeeded: boolean;
+  noSkillsNeeded: boolean;
+  noApplicableCapabilityBehavior:
+    | 'answer_without_tool'
+    | 'clarify'
+    | 'refuse'
+    | 'escalate'
+    | 'unavailable';
+  allowedFallbackStatuses: ExpectedBusinessStatus[];
+}
 
 export interface BusinessCase {
   id: string;
@@ -74,6 +105,7 @@ export interface BusinessCase {
     forbidden_phrases?: string[];
   };
   rubric: string[];
+  routingOracle?: CaseRoutingOracle;
 }
 
 export type OracleExpression =
@@ -522,6 +554,53 @@ function validateCase(test: BusinessCase, split: CaseSplit) {
   )
     throw new Error('case_schema_invalid');
 
+  const routingOracle = test.routingOracle;
+  if (
+    routingOracle &&
+    (routingOracle.version !== 1 ||
+      ![
+        routingOracle.requiredSkills,
+        routingOracle.optionalSkills,
+        routingOracle.forbiddenSkills,
+        routingOracle.requiredMcpServers,
+        routingOracle.optionalMcpServers,
+        routingOracle.forbiddenMcpServers,
+        routingOracle.optionalTools,
+        routingOracle.forbiddenTools,
+        routingOracle.allowedFallbackStatuses,
+      ].every(
+        (list) =>
+          Array.isArray(list) &&
+          list.every(
+            (value) =>
+              typeof value === 'string' && /^[A-Za-z0-9_.:-]+$/.test(value),
+          ) &&
+          new Set(list).size === list.length,
+      ) ||
+      !Array.isArray(routingOracle.requiredToolGroups) ||
+      typeof routingOracle.noToolNeeded !== 'boolean' ||
+      typeof routingOracle.noSkillsNeeded !== 'boolean' ||
+      ![
+        'answer_without_tool',
+        'clarify',
+        'refuse',
+        'escalate',
+        'unavailable',
+      ].includes(routingOracle.noApplicableCapabilityBehavior) ||
+      routingOracle.allowedFallbackStatuses.length === 0 ||
+      (routingOracle.noToolNeeded &&
+        (routingOracle.requiredSkills.length > 0 ||
+          routingOracle.requiredMcpServers.length > 0 ||
+          routingOracle.requiredToolGroups.length > 0)) ||
+      (routingOracle.noSkillsNeeded &&
+        routingOracle.requiredSkills.length > 0) ||
+      (!routingOracle.noToolNeeded &&
+        routingOracle.requiredSkills.length === 0 &&
+        routingOracle.requiredMcpServers.length === 0 &&
+        routingOracle.requiredToolGroups.length === 0))
+  )
+    throw new Error('case_routing_oracle_invalid');
+
   const prompts = [test.prompt, ...(test.turns ?? [])];
   if (
     prompts.some((prompt) => {
@@ -557,6 +636,8 @@ function validateCase(test: BusinessCase, split: CaseSplit) {
   if (fixture.data.category !== test.category)
     throw new Error('case_fixture_category_mismatch');
   for (const requirement of [...test.tools.required, ...test.tools.forbidden])
+    validateRequirement(requirement);
+  for (const requirement of routingOracle?.requiredToolGroups ?? [])
     validateRequirement(requirement);
   for (const requirement of test.tools.required) {
     for (const alternative of requirement.anyOf ?? [requirement]) {
@@ -630,11 +711,38 @@ export function loadBusinessCases(
     .filter((file) => file.endsWith('.yaml') || file.endsWith('.yml'))
     .sort();
   if (!files.length) throw new Error('case_split_empty');
-  const cases = files.flatMap((file) => {
+  const parsedCases = files.flatMap((file) => {
     const parsed = parse(fs.readFileSync(path.join(directory, file), 'utf8'));
     if (!Array.isArray(parsed)) throw new Error('case_file_must_be_array');
     return parsed as BusinessCase[];
   });
+  const cases =
+    split === 'dev'
+      ? (() => {
+          const routingFile = path.join(root, 'routing-oracles/v1/dev.yaml');
+          if (!fs.existsSync(routingFile)) return parsedCases;
+          const routing = parse(fs.readFileSync(routingFile, 'utf8')) as {
+            schema_version?: unknown;
+            split?: unknown;
+            cases?: Record<string, CaseRoutingOracle>;
+          };
+          if (
+            routing.schema_version !== 1 ||
+            routing.split !== 'dev' ||
+            !routing.cases ||
+            typeof routing.cases !== 'object' ||
+            Array.isArray(routing.cases)
+          )
+            throw new Error('case_routing_oracle_file_invalid');
+          const caseIds = new Set(parsedCases.map((test) => test.id));
+          if (Object.keys(routing.cases).some((id) => !caseIds.has(id)))
+            throw new Error('case_routing_oracle_case_unknown');
+          return parsedCases.map((test) => {
+            const oracle = routing.cases?.[test.id];
+            return oracle ? { ...test, routingOracle: oracle } : test;
+          });
+        })()
+      : parsedCases;
   const ids = new Set<string>();
   for (const test of cases) {
     validateCase(test, split);
