@@ -62,6 +62,9 @@ addLines(files, git(['ls-files', '--others', '--exclude-standard']));
 const candidates = [...files]
   .filter((file) => supportedExtensions.has(path.extname(file).toLowerCase()))
   .filter((file) => fs.existsSync(path.join(root, file)))
+  // Prettier refuses explicit symlink paths (AGENTS.md -> CLAUDE.md); the
+  // target is formatted under its own name.
+  .filter((file) => !fs.lstatSync(path.join(root, file)).isSymbolicLink())
   .sort();
 
 if (candidates.length === 0) {
