@@ -1526,6 +1526,20 @@ export class IMConnectionManager {
    * Check if a specific JID has a connected channel available.
    * Uses the same persisted owner/account routing as sendMessage.
    */
+  /**
+   * True when the provider would treat a repeat of the last send to `jid` as
+   * the same request (same endpoint and anchor), so its dedup key applies.
+   */
+  isProviderDedupReplayDeterministic(jid: string): boolean {
+    const channelType = getChannelType(jid);
+    if (!channelType) return false;
+    const channel = this.findChannelRoute(jid, channelType)?.channel;
+    if (!channel?.isConnected() || !channel.isDedupReplayDeterministic) {
+      return false;
+    }
+    return channel.isDedupReplayDeterministic(extractProviderTarget(jid));
+  }
+
   isChannelAvailableForJid(jid: string): boolean {
     const channelType = getChannelType(jid);
     if (!channelType) return false;

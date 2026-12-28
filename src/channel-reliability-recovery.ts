@@ -223,7 +223,12 @@ export async function reconcileChannelReliabilityOnStartup(
  */
 export function startChannelReliabilityRecoveryLoop(
   reconciler: StreamingCardReconciler,
-  options: { intervalMs?: number; runImmediately?: boolean } = {},
+  options: {
+    intervalMs?: number;
+    runImmediately?: boolean;
+    /** Extra recovery work run after each pass, inside the same single flight. */
+    afterPass?: () => Promise<void>;
+  } = {},
 ): { trigger(): Promise<void>; stop(): void } {
   const intervalMs = Math.max(1_000, options.intervalMs ?? 15_000);
   const bootBacklogCutoff = new Date(Date.now() - 1).toISOString();
@@ -242,6 +247,17 @@ export function startChannelReliabilityRecoveryLoop(
           { err: error },
           'Live channel reliability reconciliation pass failed',
         );
+      })
+      .then(async () => {
+        if (stopped || !options.afterPass) return;
+        try {
+          await options.afterPass();
+        } catch (error) {
+          logger.error(
+            { err: error },
+            'Channel reliability post-pass recovery failed',
+          );
+        }
       })
       .finally(() => {
         active = null;

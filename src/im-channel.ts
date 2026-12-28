@@ -239,6 +239,8 @@ export interface IMChannel {
     chat_mode?: string;
     group_message_type?: string;
   } | null>;
+  /** See FeishuConnection.isDedupReplayDeterministic. */
+  isDedupReplayDeterministic?(chatId: string): boolean;
   /** Execute a credential-free operation through this exact Feishu Bot. */
   executeFeishuCapability?(
     context: ChannelTurnContext,
@@ -328,6 +330,10 @@ export function createFeishuChannel(config: FeishuConnectionConfig): IMChannel {
         await inner.stop();
         inner = null;
       }
+    },
+
+    isDedupReplayDeterministic(chatId: string): boolean {
+      return inner?.isDedupReplayDeterministic(chatId) ?? false;
     },
 
     async sendMessage(

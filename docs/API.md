@@ -784,8 +784,11 @@ Web 和 Runtime 不再把它们当作第二个可写真相源。
 Agent 镜像只由 `main` 分支的 GitHub Actions 构建并发布。该接口仅在运行主机上执行
 `docker pull` 更新已发布镜像，不在用户机器上编译镜像。
 
-投递结果不确定的 outbox 记录会围栏住整个 Turn，运行时无法自行判定，只能由人工
-确认后放行。`resolve` 使用 `expectedRevision` 做 compare-and-set，取值为
+投递结果不确定的 outbox 记录会围栏住整个 Turn。飞书文本消息是唯一的例外：发送时
+带有由 outbox 幂等 key 派生的 `uuid`，飞书会丢弃 1 小时内相同 `uuid` 的重复请求，
+所以恢复循环会在记录创建后 50 分钟内，对发送端点固定的路由（话题回复、已知群聊）
+用同一 `uuid` 自动重发，成功后标记为 `delivered`；重发失败的记录保持不确定状态。
+其余记录（图片、文件、私聊、超出窗口、启用去重之前发出的消息）仍需人工确认后放行。`resolve` 使用 `expectedRevision` 做 compare-and-set，取值为
 `delivered`（需要 `providerMessageId`）或 `failed`；revision 过期返回 409，
 调用方必须重新读取后再决定，不能盲目重试。列表不返回 payload。
 

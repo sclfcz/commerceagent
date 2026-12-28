@@ -183,6 +183,13 @@ export interface FeishuChatInfo {
 export interface FeishuConnection {
   connect(opts: ConnectOptions): Promise<boolean>;
   stop(): Promise<void>;
+  /**
+   * True when sending to `chatId` again would hit the same endpoint and
+   * anchor as before: topic replies (fixed root) and known group chats
+   * (always message.create). P2P sends reply to the latest inbound message,
+   * which can change, so they are not.
+   */
+  isDedupReplayDeterministic(chatId: string): boolean;
   sendMessage(
     chatId: string,
     text: string,
@@ -3459,6 +3466,18 @@ export function createFeishuConnection(
       }
       client = null;
       lastWsStateConnected = false;
+    },
+
+    isDedupReplayDeterministic(chatId: string): boolean {
+      if (!client) return false;
+      let target: FeishuRouteTarget;
+      try {
+        target = requireFeishuRouteTarget(chatId);
+      } catch {
+        return false;
+      }
+      if (target.rootMessageId) return true;
+      return chatTypeById.get(target.chatId) === 'group';
     },
 
     async sendMessage(

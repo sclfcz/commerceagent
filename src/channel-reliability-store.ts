@@ -1799,6 +1799,79 @@ function claimChannelOutbox(
   })();
 }
 
+export interface SendingChannelOutboxItem extends ChannelOutboxItem {
+  status: 'sending';
+  leaseOwner: string;
+  leaseExpiresAt: string;
+}
+
+/**
+ * Uncertain rows that a provider-side dedup key makes safe to send again:
+ * created inside the provider's dedup window and not touched for `quietMs`.
+ */
+export function listReplayableUncertainChannelOutbox(input: {
+  provider: string;
+  kind: string;
+  createdAfter: string;
+  updatedBefore: string;
+  maxAttempt: number;
+  limit?: number;
+}): ChannelOutboxItem[] {
+  const rows = requireDatabase()
+    .prepare(
+      `SELECT * FROM channel_outbox
+       WHERE status = 'uncertain' AND provider = ? AND kind = ?
+         AND created_at > ? AND updated_at <= ? AND attempt < ?
+         AND lease_owner IS NULL AND payload IS NOT NULL
+       ORDER BY created_at, turn_run_id, ordinal LIMIT ?`,
+    )
+    .all(
+      input.provider,
+      input.kind,
+      input.createdAfter,
+      input.updatedBefore,
+      input.maxAttempt,
+      input.limit ?? 50,
+    ) as OutboxRow[];
+  return rows.map(mapOutbox);
+}
+
+/**
+ * Move one `uncertain` row straight back to `sending` under a fresh lease so
+ * the same provider request can be repeated. Fenced on the revision the
+ * caller read, so an operator resolution or another replayer wins cleanly.
+ * The caller must finish with completeChannelOutbox or failChannelOutbox.
+ */
+export function reclaimUncertainChannelOutboxForReplay(
+  id: string,
+  expectedRevision: number,
+  owner: string,
+  leaseMs: number,
+  nowInput?: Date | string,
+): SendingChannelOutboxItem | undefined {
+  const connection = requireDatabase();
+  const now = isoNow(nowInput);
+  const expires = addMilliseconds(now, leaseMs);
+  return connection.transaction(() => {
+    const changed = connection
+      .prepare(
+        `UPDATE channel_outbox
+         SET status = 'sending', lease_owner = ?, lease_token = lease_token + 1,
+             lease_expires_at = ?, attempt = attempt + 1,
+             revision = revision + 1, updated_at = ?
+         WHERE id = ? AND status = 'uncertain' AND revision = ?
+           AND lease_owner IS NULL`,
+      )
+      .run(owner, expires, now, id, expectedRevision);
+    if (changed.changes !== 1) return undefined;
+    return mapOutbox(
+      connection
+        .prepare('SELECT * FROM channel_outbox WHERE id = ?')
+        .get(id) as OutboxRow,
+    ) as SendingChannelOutboxItem;
+  })();
+}
+
 export function renewChannelOutboxLease(
   claim: Pick<ClaimedChannelOutboxItem, 'id' | 'leaseOwner' | 'leaseToken'>,
   leaseMs: number,

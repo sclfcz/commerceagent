@@ -21,6 +21,10 @@ import { detectImageMimeType } from './image-detector.js';
 import { interruptibleSleep } from './message-notifier.js';
 import { createIpcSendDeduplicator } from './ipc-send-dedup.js';
 import {
+  FEISHU_DEDUP_SINCE_STATE_KEY,
+  replayUncertainFeishuTextOutbox,
+} from './channel-outbox-replay.js';
+import {
   isIpcResultFileName,
   sortIpcRequestFileNames,
 } from './ipc-file-names.js';
@@ -22033,8 +22037,33 @@ async function main(): Promise<void> {
       'Channel outbox recovered retryable pre-send work',
     );
   }
-  channelReliabilityRecoveryLoop =
-    startChannelReliabilityRecoveryLoop(imManager);
+  // Rows created before this marker were sent without a Feishu dedup uuid
+  // and must never be replayed automatically.
+  let feishuDedupSince = getRouterState(FEISHU_DEDUP_SINCE_STATE_KEY);
+  if (!feishuDedupSince) {
+    feishuDedupSince = new Date().toISOString();
+    setRouterState(FEISHU_DEDUP_SINCE_STATE_KEY, feishuDedupSince);
+  }
+  const outboxReplayOwner = `outbox-replay:${process.pid}:${crypto.randomUUID()}`;
+  channelReliabilityRecoveryLoop = startChannelReliabilityRecoveryLoop(
+    imManager,
+    {
+      afterPass: async () => {
+        const replay = await replayUncertainFeishuTextOutbox({
+          dedupSince: feishuDedupSince,
+          owner: outboxReplayOwner,
+          isChannelAvailable: (jid) => imManager.isChannelAvailableForJid(jid),
+          isReplayEndpointDeterministic: (jid) =>
+            imManager.isProviderDedupReplayDeterministic(jid),
+          sendText: (jid, text, options) =>
+            imManager.sendMessage(jid, text, [], options),
+        });
+        if (replay.delivered > 0 || replay.stillUncertain > 0) {
+          logger.info(replay, 'Uncertain Feishu text replay pass');
+        }
+      },
+    },
+  );
   unsubscribeChannelReadyRecovery = imManager.onChannelReady(() => {
     void channelReliabilityRecoveryLoop?.trigger();
   });

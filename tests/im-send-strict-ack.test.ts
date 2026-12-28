@@ -217,6 +217,15 @@ describe('IM strict send acknowledgement', () => {
     ).not.toHaveProperty('uuid');
   });
 
+  test('Feishu treats only topic replies and known groups as replay-deterministic', async () => {
+    const { feishu } = await connectedTransports();
+    // A topic reply always targets its fixed root message.
+    expect(feishu.isDedupReplayDeterministic('oc_1#root:om_root')).toBe(true);
+    // An unknown chat may be P2P, whose reply anchor is the latest inbound.
+    expect(feishu.isDedupReplayDeterministic('oc_unknown')).toBe(false);
+    expect(feishu.isDedupReplayDeterministic('')).toBe(false);
+  });
+
   test('Feishu chat inventory reports every visible chat to registration', async () => {
     const feishu = createFeishuConnection({
       appId: 'app',
