@@ -51,7 +51,11 @@ test-results/
 /inbox-after-readall.png
 
 # Local tooling metadata
-.claude/
+.claude/*
+# Shared verification skill is tracked; other local skills stay ignored.
+!.claude/skills/
+.claude/skills/*
+!.claude/skills/verify-commerceagent/
 .mcp.json
 /.omc/
 .trae/
@@ -88,3 +92,6 @@ desktop/.metadata_never_index
 
 # Local skill bundles
 ego-browser-skill.zip
+
+# verify-commerceagent evidence
+.verify-artifacts/
