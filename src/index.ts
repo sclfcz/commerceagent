@@ -21,6 +21,10 @@ import { detectImageMimeType } from './image-detector.js';
 import { interruptibleSleep } from './message-notifier.js';
 import { createIpcSendDeduplicator } from './ipc-send-dedup.js';
 import {
+  isIpcResultFileName,
+  sortIpcRequestFileNames,
+} from './ipc-file-names.js';
+import {
   acknowledgeIpcReplyTurn,
   decideAssistantPrimaryProjection,
   isGenuineReplyResult,
@@ -10397,7 +10401,9 @@ function startIpcWatcher(): void {
       // Process messages from this group's IPC directory
       try {
         const messageEntries = await fsp.readdir(messagesDir);
-        const messageFiles = messageEntries.filter((f) => f.endsWith('.json'));
+        const messageFiles = sortIpcRequestFileNames(
+          messageEntries.filter((f) => f.endsWith('.json')),
+        );
         for (const file of messageFiles) {
           const filePath = path.join(messagesDir, file);
           let messageRequestId: string | undefined;
@@ -11373,37 +11379,7 @@ function startIpcWatcher(): void {
         });
 
         // 清理孤儿结果文件（容器崩溃或超时后残留，超过 10 分钟自动删除）
-        const RESULT_FILE_PREFIXES = [
-          'install_skill_result_',
-          'uninstall_skill_result_',
-          'list_tasks_result_',
-          'schedule_task_result_',
-          'cancel_task_result_',
-          'pause_task_result_',
-          'resume_task_result_',
-          'update_task_result_',
-          'run_task_now_result_',
-          'stop_task_run_result_',
-          'restore_task_result_',
-          'list_task_runs_result_',
-          'send_file_result_',
-          'discord_get_history_result_',
-          'discord_get_channel_info_result_',
-          'discord_get_server_info_result_',
-          'agent_profile_list_result_',
-          'agent_profile_get_result_',
-          'agent_profile_draft_get_result_',
-          'agent_capability_catalog_result_',
-          'agent_profile_prepare_result_',
-          'agent_profile_publish_result_',
-          'agent_profile_discard_result_',
-          'workspace_memory_result_',
-          'commerceagent_owner_profile_result_',
-          'create_refund_request_result_',
-          'escalate_to_human_result_',
-        ];
-        const isResultFile = (name: string) =>
-          RESULT_FILE_PREFIXES.some((p) => name.startsWith(p));
+        const isResultFile = isIpcResultFileName;
 
         for (const entry of allEntries) {
           if (
@@ -11427,14 +11403,16 @@ function startIpcWatcher(): void {
           }
         }
 
-        const taskFiles = allEntries
-          .filter(
-            (entry) =>
-              entry.isFile() &&
-              entry.name.endsWith('.json') &&
-              !isResultFile(entry.name),
-          )
-          .map((entry) => entry.name);
+        const taskFiles = sortIpcRequestFileNames(
+          allEntries
+            .filter(
+              (entry) =>
+                entry.isFile() &&
+                entry.name.endsWith('.json') &&
+                !isResultFile(entry.name),
+            )
+            .map((entry) => entry.name),
+        );
         for (const file of taskFiles) {
           const filePath = path.join(tasksDir, file);
           let parsedData: { type?: string; requestId?: string } | undefined;
@@ -13594,6 +13572,7 @@ async function processTaskIpc(
         sourceGroup,
         sourceGroupEntry,
         isAdminHome,
+        tasksDir,
       );
       break;
 
@@ -13827,7 +13806,8 @@ async function processTaskIpc(
           );
           break;
         }
-        const tasksDir = path.join(DATA_DIR, 'ipc', sourceGroup, 'tasks');
+        // Reply into the exact tasks dir the request came from, so sub-agent
+        // and isolated-task runners see it (see writeTaskResult).
         const tasksDirResolved = path.resolve(tasksDir);
         const resultFileName = `install_skill_result_${requestId}.json`;
         const resultFilePath = path.resolve(tasksDir, resultFileName);
@@ -13904,7 +13884,8 @@ async function processTaskIpc(
           );
           break;
         }
-        const tasksDir = path.join(DATA_DIR, 'ipc', sourceGroup, 'tasks');
+        // Reply into the exact tasks dir the request came from, so sub-agent
+        // and isolated-task runners see it (see writeTaskResult).
         const tasksDirResolved = path.resolve(tasksDir);
         const resultFileName = `uninstall_skill_result_${requestId}.json`;
         const resultFilePath = path.resolve(tasksDir, resultFileName);
@@ -14368,6 +14349,7 @@ async function handleDiscordIpcRequest(
   sourceGroup: string,
   sourceGroupEntry: RegisteredGroup | undefined,
   isAdminHome: boolean,
+  tasksDir: string,
 ): Promise<void> {
   const requestId = data.requestId;
   if (!requestId || !SAFE_REQUEST_ID_RE.test(requestId)) {
@@ -14378,7 +14360,6 @@ async function handleDiscordIpcRequest(
     return;
   }
 
-  const tasksDir = path.join(DATA_DIR, 'ipc', sourceGroup, 'tasks');
   const tasksDirResolved = path.resolve(tasksDir);
   const resultFileName = `${data.type}_result_${requestId}.json`;
   const resultFilePath = path.resolve(tasksDir, resultFileName);
