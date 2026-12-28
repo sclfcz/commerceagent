@@ -246,8 +246,9 @@ describe('v72 organization upgrade safety', () => {
   test('rolls back v72 schema and backfill if writing the version fails', () => {
     seedV71Balance();
     const probe = new Database(dbPath);
+    // The v72 step commits its own version number, not the head version.
     probe.exec(`CREATE TRIGGER fail_v72_version BEFORE INSERT ON router_state
-      WHEN NEW.key = 'schema_version' AND NEW.value = '${db.CURRENT_SCHEMA_VERSION}'
+      WHEN NEW.key = 'schema_version' AND NEW.value = '72'
       BEGIN SELECT RAISE(ABORT, 'injected upgrade failure'); END`);
     probe.close();
     process.env.COMMERCEAGENT_MIGRATION_BACKUP_DIR = migrationBackups;

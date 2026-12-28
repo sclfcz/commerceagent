@@ -2552,6 +2552,9 @@ export function initDatabase(): void {
     }
   }
 
+  // Each versioned step commits its own version number together with its
+  // changes. Writing the head version from an earlier step would make a
+  // restart after a failed later step skip that step for good.
   if (Number(rawSchemaVersionBeforeInit ?? 0) < 72) {
     try {
       migratePersonalOrganizations();
@@ -2565,7 +2568,7 @@ export function initDatabase(): void {
   // tables already exist from v72; this version seeds the built-in capability
   // grants, adds the session-level Agent Profile override and re-projects
   // identity hashes without emitting configuration-change notices.
-  if (Number(rawSchemaVersionBeforeInit ?? 0) < 73) {
+  if (readSchemaVersionAfterStep() < 73) {
     try {
       migrateOrgCapabilitiesAndIdentity();
     } catch (error) {
@@ -2579,7 +2582,7 @@ export function initDatabase(): void {
   // the operator queue. Both are Workspace-scoped, carry the Workspace's
   // org_id, and are deduplicated per order by a partial unique index on the
   // open status.
-  if (Number(rawSchemaVersionBeforeInit ?? 0) < 74) {
+  if (readSchemaVersionAfterStep() < 74) {
     try {
       migrateCustomerSupportSchema();
     } catch (error) {
@@ -2589,12 +2592,16 @@ export function initDatabase(): void {
   }
 }
 
+function readSchemaVersionAfterStep(): number {
+  return Number(getRouterStateInternal('schema_version') ?? 0);
+}
+
 function migrateCustomerSupportSchema(): void {
   db.transaction(() => {
     createCustomerSupportSchema(db);
     db.prepare(
       'INSERT OR REPLACE INTO router_state (key, value) VALUES (?, ?)',
-    ).run('schema_version', String(CURRENT_SCHEMA_VERSION));
+    ).run('schema_version', '74');
   }).immediate();
 }
 
@@ -2662,7 +2669,7 @@ function migrateOrgCapabilitiesAndIdentity(): void {
     }
     db.prepare(
       'INSERT OR REPLACE INTO router_state (key, value) VALUES (?, ?)',
-    ).run('schema_version', String(CURRENT_SCHEMA_VERSION));
+    ).run('schema_version', '73');
   }).immediate();
 }
 
@@ -2803,7 +2810,7 @@ function migratePersonalOrganizations(): void {
       }
       db.prepare(
         'INSERT OR REPLACE INTO router_state (key, value) VALUES (?, ?)',
-      ).run('schema_version', String(CURRENT_SCHEMA_VERSION));
+      ).run('schema_version', '72');
       return counts;
     })
     .immediate();
@@ -5272,10 +5279,21 @@ export function updateTaskWorkspace(
 }
 
 export function deleteTask(id: string): void {
-  // Delete child records first (FK constraint)
-  db.prepare('DELETE FROM task_runs WHERE task_id = ?').run(id);
-  db.prepare('DELETE FROM task_run_logs WHERE task_id = ?').run(id);
-  db.prepare('DELETE FROM scheduled_tasks WHERE id = ?').run(id);
+  // Delete child records first (FK constraint), all or nothing.
+  db.transaction((taskId: string) => {
+    db.prepare('DELETE FROM task_runs WHERE task_id = ?').run(taskId);
+    db.prepare('DELETE FROM task_run_logs WHERE task_id = ?').run(taskId);
+    db.prepare('DELETE FROM scheduled_tasks WHERE id = ?').run(taskId);
+  })(id);
+}
+
+/**
+ * Run `fn` in one IMMEDIATE transaction on the main connection. Accessors
+ * that open their own transaction inside it nest as savepoints, so a
+ * multi-accessor business operation commits or rolls back as a whole.
+ */
+export function runInImmediateTransaction<T>(fn: () => T): T {
+  return db.transaction(fn).immediate();
 }
 
 export function deleteTasksForGroup(groupFolder: string): void {
